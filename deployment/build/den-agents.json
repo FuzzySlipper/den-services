@@ -33,7 +33,7 @@
   "toolchains": {
     "rust": "rustup run stable cargo --version && cc --version",
     "rust-verify": "cargo fmt --version && cargo clippy --version && type -P rg python3",
-    "engine-linux": "pkg-config --exists --print-errors alsa && compgen -G '/usr/share/vulkan/icd.d/lvp_icd*.json'",
+    "engine-linux": "pkg-config --exists --print-errors alsa && test -r /usr/share/vulkan/icd.d/lvp_icd.json",
     "dotnet10": "dotnet --list-sdks | grep -E '^10\\.'",
     "csharp-sdk": "type -P clang jq unzip rg python3 && find /usr/lib -name libclang.so -print -quit | grep .",
     "engine-pair": "type -P cmake ninja node pnpm curl && node -e 'const [major, minor] = process.versions.node.split(\".\").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)' && pnpm --version && pkg-config --exists --print-errors fontconfig libudev",
@@ -47,13 +47,13 @@
         "verify": {
           "command": ["./scripts/verify.sh"],
           "toolchains": ["rust", "rust-verify", "engine-linux"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable", "WGPU_BACKEND": "vulkan"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "WGPU_BACKEND": "vulkan", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
           "min_free_gib": 64
         },
         "verify-csharp": {
           "command": ["./scripts/verify-csharp.sh"],
           "toolchains": ["rust", "engine-linux", "dotnet10", "csharp-sdk"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
           "min_free_gib": 64
         },
         "shader-matrix": {

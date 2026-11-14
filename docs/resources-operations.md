@@ -103,8 +103,10 @@ install -D -m 0640 deployment/build/den-agents.json ~/.config/den-build/config.j
 
 Use `--config FILE` or `DEN_BUILD_CONFIG_PATH` to select a different file.
 The config maps repositories and headless lanes to their scripts or CI
-commands, required toolchain probes, and minimum free disk space. Engine has
-`verify`, `verify-csharp`, `shader-matrix` and `pair`. The `pair` lane builds
+commands, required toolchain probes, and minimum free disk space. Engine's
+`verify` and `verify-csharp` lanes select llvmpipe through `VK_DRIVER_FILES`
+so their Vulkan rendering can run alongside ComfyUI on the Strix workers.
+`shader-matrix` validates shaders without creating a device. The `pair` lane builds
 and exercises the SDK/runtime archive on Ubuntu 26.04 LTS and prints its
 worker-local output path. A lane's `os` is either an `/etc/os-release` `ID`
 (any release) or `ID-VERSION_ID`. The pair lane pins `ubuntu-26.04` so
