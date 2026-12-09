@@ -115,3 +115,99 @@ func TestPostgresStoreScopeLifecycle(t *testing.T) {
 		t.Fatal("GetScope(deleted) error = nil")
 	}
 }
+
+// TestPostgresStoreSerializesRefNamespaceClaims races a handle change to X
+// against a create of id X. Both queue behind a held namespace lock, so their
+// checks cannot both run before either write; exactly one claim may win.
+func TestPostgresStoreSerializesRefNamespaceClaims(t *testing.T) {
+	databaseURL := os.Getenv("DEN_PROJECTS_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("DEN_PROJECTS_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, postgres.PoolConfig{DatabaseURL: databaseURL})
+	if err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	defer pool.Close()
+	store := NewStore(pool)
+
+	suffix := time.Now().UTC().Format("20060102150405000000000")
+	ownerID := "ref-race-owner-" + suffix
+	contested := "ref-race-x-" + suffix
+	owner, err := NewScope(NewScopeParams{ID: ownerID, Name: "Owner", CreatedAt: fixedClock(), UpdatedAt: fixedClock()})
+	if err != nil {
+		t.Fatalf("NewScope() error = %v", err)
+	}
+	if _, err := store.CreateScope(ctx, owner); err != nil {
+		t.Fatalf("CreateScope(owner) error = %v", err)
+	}
+	defer func() {
+		_, _ = store.DeleteScope(ctx, ownerID)
+		_, _ = store.DeleteScope(ctx, contested)
+	}()
+
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	defer func() { _ = gate.Rollback(ctx) }() // released on every exit, so pool.Close never waits
+	if err := lockRefNamespace(ctx, gate); err != nil {
+		t.Fatalf("lockRefNamespace() error = %v", err)
+	}
+
+	results := make(chan error, 2)
+	go func() {
+		_, err := store.UpdateScope(ctx, ownerID, ScopePatch{Handle: &contested}, fixedClock())
+		results <- err
+	}()
+	go func() {
+		shadow, err := NewScope(NewScopeParams{ID: contested, Name: "Shadow", CreatedAt: fixedClock(), UpdatedAt: fixedClock()})
+		if err != nil {
+			results <- err
+			return
+		}
+		_, err = store.CreateScope(ctx, shadow)
+		results <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `select count(*) from pg_locks where locktype = 'advisory' and not granted`).Scan(&waiting); err != nil {
+			t.Fatalf("counting lock waiters: %v", err)
+		}
+		if waiting >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d claims waited on the namespace lock", waiting)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := gate.Rollback(ctx); err != nil {
+		t.Fatalf("Rollback(gate) error = %v", err)
+	}
+
+	succeeded := 0
+	for range 2 {
+		err := <-results
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, ErrHandleTaken):
+		default:
+			t.Fatalf("claim error = %v, want success or ErrHandleTaken", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("%d claims on %q succeeded, want exactly 1", succeeded, contested)
+	}
+	var claimants int
+	if err := pool.QueryRow(ctx, `select count(*) from den_projects.projects where id = $1 or handle = $1`, contested).Scan(&claimants); err != nil {
+		t.Fatalf("counting claimants: %v", err)
+	}
+	if claimants != 1 {
+		t.Fatalf("%d scopes claim %q, want 1", claimants, contested)
+	}
+}

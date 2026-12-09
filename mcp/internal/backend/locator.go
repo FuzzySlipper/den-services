@@ -105,6 +105,7 @@ func (l *Locator) Call(ctx context.Context, call ToolCall) (Result, *Failure, er
 		return result, failure, err
 	}
 	l.markState(backend.Name, StateReady)
+	result.Value = l.client.withProjectHandles(ctx, backends, result.Value)
 	return result, nil, nil
 }
 

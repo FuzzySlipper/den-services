@@ -33,6 +33,9 @@ func (s *Store) CreateScope(ctx context.Context, scope *Scope) (*Scope, error) {
 		return nil, fmt.Errorf("creating scope %s: %w", scope.ID(), err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockRefNamespace(ctx, tx); err != nil {
+		return nil, err
+	}
 	// A new id must not shadow another scope's handle, nor its handle anything.
 	for _, ref := range []string{scope.ID(), scope.CustomHandle()} {
 		if err := checkRefFree(ctx, tx, scope.ID(), ref); err != nil {
@@ -104,6 +107,9 @@ func (s *Store) UpdateScope(ctx context.Context, id string, patch ScopePatch, up
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if patch.Handle != nil && *patch.Handle != "" {
+		if err := lockRefNamespace(ctx, tx); err != nil {
+			return nil, err
+		}
 		if err := checkRefFree(ctx, tx, id, *patch.Handle); err != nil {
 			return nil, err
 		}
@@ -134,6 +140,17 @@ func (s *Store) UpdateScope(ctx context.Context, id string, patch ScopePatch, up
 		return nil, fmt.Errorf("updating scope %s: %w", id, err)
 	}
 	return scope, nil
+}
+
+// lockRefNamespace serializes every claim on the shared id/handle namespace
+// until the transaction ends. The unique indexes cover id and handle only
+// separately, so without it a create of id X and a handle change to X could
+// both pass checkRefFree and both commit.
+func lockRefNamespace(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, lockRefNamespaceSQL, int64(refNamespaceLockKey)); err != nil {
+		return fmt.Errorf("locking scope ref namespace: %w", err)
+	}
+	return nil
 }
 
 // checkRefFree fails when ref is already another scope's id or handle. The
@@ -339,6 +356,12 @@ from den_projects.projects
 where id = $1 or handle = $1
 order by (id = $1) desc
 limit 1`
+
+// refNamespaceLockKey is the transaction advisory lock key for claims on the
+// shared id/handle namespace ("den_projects.scope_refs" as eight bytes).
+const refNamespaceLockKey = 0x64656e5f72656673
+
+const lockRefNamespaceSQL = `select pg_advisory_xact_lock($1)`
 
 const refOwnerSQL = `
 select id

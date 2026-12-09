@@ -237,6 +237,14 @@ Handle resolution for edge adapters:
     service, so tasks, messages, documents, review and the rest stay id-only.
     The MCP facade resolves top-level `project_id` and `space_id` arguments of
     every tool; when projects cannot resolve a value it forwards it unchanged.
+  - On the way out, the MCP facade adds `project_handle` beside every
+    `project_id` in a tool result, in structured content and in JSON text
+    content, whenever that project's handle differs from its id. `project_id`
+    is never replaced, so scripts that compare ids keep working, and results
+    for unaliased projects are unchanged.
+  - Handle claims (a create, or a handle change) take one transaction-scoped
+    advisory lock, so a create of id X and a handle change to X cannot both
+    pass the namespace check.
   - Every other route, including `/v1/scopes/{id}` and `assert-writable`,
     accepts ids only, so a handle can never be stored as a `project_id`.
   - Den document addresses keep the id in stored links.
