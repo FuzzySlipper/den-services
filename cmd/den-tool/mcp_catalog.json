@@ -1,5 +1,5 @@
 {
-  "revision": "mcp-catalog-v7",
+  "revision": "mcp-catalog-v8",
   "tools": [
     {
       "name": "add_agent_guidance_entry",
@@ -3519,7 +3519,7 @@
     },
     {
       "name": "update_project",
-      "description": "Update mutable metadata fields for an existing project. Only fields explicitly provided (non-null) are changed; empty root_path and repository_url clear those fields.",
+      "description": "Update mutable metadata fields for an existing project. Only fields explicitly provided (non-null) are changed; empty root_path and repository_url clear those fields. Every project_id argument accepts the project's handle as well as its id.",
       "backend": "projects",
       "operation": "update_project",
       "workflow_tier": "operator",
@@ -3529,6 +3529,14 @@
           "description": {
             "default": null,
             "description": "Updated description (optional).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle": {
+            "default": null,
+            "description": "Short alias shown and accepted in place of the project id (lowercase letters, digits, '.', '_' or '-'). The id stays the stored key. Set to an empty string or to the id to clear it.",
             "type": [
               "string",
               "null"

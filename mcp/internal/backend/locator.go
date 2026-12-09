@@ -67,6 +67,10 @@ func (l *Locator) Call(ctx context.Context, call ToolCall) (Result, *Failure, er
 	}
 	var result Result
 	var failure *Failure
+	call, err = l.client.withResolvedProjectRefs(ctx, backends, call)
+	if err != nil {
+		return result, nil, err
+	}
 	switch {
 	case registry.TaskDerivesProject(call.Operation):
 		call, failure, err = l.client.withCanonicalTaskProject(ctx, backends, call)

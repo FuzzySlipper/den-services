@@ -12,6 +12,7 @@ type ScopeStore interface {
 	Ping(ctx context.Context) error
 	CreateScope(ctx context.Context, scope *Scope) (*Scope, error)
 	GetScope(ctx context.Context, id string) (*Scope, error)
+	ResolveScope(ctx context.Context, ref string) (*Scope, error)
 	ListScopes(ctx context.Context, query ListScopesQuery) ([]*Scope, error)
 	UpdateScope(ctx context.Context, id string, patch ScopePatch, updatedAt time.Time) (*Scope, error)
 	UpdateCrewNotify(ctx context.Context, id string, edit func(CrewNotify) (CrewNotify, error), updatedAt time.Time) (*Scope, error)
@@ -26,6 +27,8 @@ type ListScopesQuery struct {
 }
 
 type ScopePatch struct {
+	// Handle is the normalized custom handle: nil leaves it, "" clears it.
+	Handle        *string
 	Name          *string
 	RootPath      *string
 	RepositoryURL *string
@@ -97,6 +100,16 @@ func (s *Service) GetScope(ctx context.Context, id string) (*Scope, error) {
 	return s.store.GetScope(ctx, id)
 }
 
+// ResolveScope finds a scope by its id or its handle. An id match wins, so an
+// existing id always keeps meaning the scope it names.
+func (s *Service) ResolveScope(ctx context.Context, ref string) (*Scope, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, validationFailed(ErrMissingID)
+	}
+	return s.store.ResolveScope(ctx, ref)
+}
+
 func (s *Service) ListProjects(ctx context.Context, includeHidden bool, includeArchived bool) ([]*Scope, error) {
 	return s.store.ListScopes(ctx, ListScopesQuery{
 		Kind:            KindProject,
@@ -135,7 +148,16 @@ func (s *Service) UpdateProject(ctx context.Context, id string, req UpdateProjec
 	if err != nil {
 		return nil, validationFailed(err)
 	}
+	var handle *string
+	if req.Handle != nil {
+		normalized, err := normalizeHandle(strings.TrimSpace(id), *req.Handle)
+		if err != nil {
+			return nil, validationFailed(err)
+		}
+		handle = &normalized
+	}
 	patch := ScopePatch{
+		Handle:        handle,
 		Name:          trimStringPointer(req.Name),
 		RootPath:      trimStringPointer(req.RootPath),
 		RepositoryURL: repositoryURL,

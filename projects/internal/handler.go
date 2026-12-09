@@ -11,6 +11,7 @@ type ScopeUseCases interface {
 	CreateProject(ctx context.Context, req CreateProjectRequest) (*Scope, error)
 	CreateSpace(ctx context.Context, req CreateSpaceRequest) (*Scope, error)
 	GetScope(ctx context.Context, id string) (*Scope, error)
+	ResolveScope(ctx context.Context, ref string) (*Scope, error)
 	ListProjects(ctx context.Context, includeHidden bool, includeArchived bool) ([]*Scope, error)
 	ListSpaces(ctx context.Context, kind string, includeHidden bool, includeArchived bool) ([]*Scope, error)
 	UpdateProject(ctx context.Context, id string, req UpdateProjectRequest) (*Scope, error)
@@ -45,6 +46,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /v1/scopes/{id}", h.getScope)
 	mux.HandleFunc("POST /v1/scopes/{id}/assert-writable", h.assertWritable)
+
+	// Edge adapters resolve a typed id or handle here before calling the
+	// owning service; the id routes above stay id-only.
+	mux.HandleFunc("GET /v1/scope-refs/{ref}", h.resolveScope)
 }
 
 func (h *Handler) createProject(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +164,15 @@ func (h *Handler) archiveSpace(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) getScope(w http.ResponseWriter, r *http.Request) {
 	h.writeScope(w, r, r.PathValue("id"))
+}
+
+func (h *Handler) resolveScope(w http.ResponseWriter, r *http.Request) {
+	scope, err := h.service.ResolveScope(r.Context(), r.PathValue("ref"))
+	if err != nil {
+		api.WriteServiceError(w, err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, toScopeResponse(scope))
 }
 
 func (h *Handler) assertWritable(w http.ResponseWriter, r *http.Request) {

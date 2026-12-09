@@ -155,6 +155,14 @@ Service rules:
   `policy` is `no_wake` (default) or `next_turn`. At most 16 per event. Den
   never calls crew-messaging. Reads omit the field when no list is set
   (Patch, 2026-11-03, #10560).
+- `handle` is an optional alias that people and agents use in place of `id`.
+  It may be changed at any time, while `id` never changes and stays the key
+  that dependent domains store. Null means the handle is the id; responses
+  always return the effective `handle`. A handle is 1-64 lowercase letters,
+  digits, `.`, `_` or `-`, starting with a letter or digit, and it shares one
+  namespace with ids: no handle may equal another scope's id or handle, and a
+  new id may not equal an existing handle. Setting the handle to the id or to
+  an empty string clears it (Patch, 2026-12-09, #11493).
 - `created_at` is immutable after insert.
 - `updated_at` changes on every metadata or visibility update.
 
@@ -184,8 +192,8 @@ Project routes:
   - Returns the project row, including `kind`, `visibility`, metadata, and
     timestamps.
 - `PATCH /v1/projects/{id}`
-  - Updates non-null `name`, `root_path`, `repository_url`, `description`,
-    `owner`, `settings_json`.
+  - Updates non-null `handle`, `name`, `root_path`, `repository_url`,
+    `description`, `owner`, `settings_json`.
 - `POST /v1/projects/{id}/crew-notify`
   - Request: optional `event` (only `on_done`, the default), `add` (list of
     `{address, policy}`), `remove` (list of addresses). Applied under a row
@@ -219,6 +227,19 @@ Scope helper routes for dependent services:
   - Returns success for `normal` and `hidden`.
   - Returns a structured conflict for `archived` unless the request includes a
     documented admin override.
+
+Handle resolution for edge adapters:
+
+- `GET /v1/scope-refs/{ref}`
+  - Returns the scope row whose `id` or `handle` is `ref`; an id match wins.
+  - Only edge adapters (the MCP facade, and so den-tool, and den-web) call
+    this. They turn a handle into the canonical id before calling an owning
+    service, so tasks, messages, documents, review and the rest stay id-only.
+    The MCP facade resolves top-level `project_id` and `space_id` arguments of
+    every tool; when projects cannot resolve a value it forwards it unchanged.
+  - Every other route, including `/v1/scopes/{id}` and `assert-writable`,
+    accepts ids only, so a handle can never be stored as a `project_id`.
+  - Den document addresses keep the id in stored links.
 
 `delete_space` should not be part of the green-path REST API. If retained for
 operator use, it must live behind an admin-only route such as

@@ -26,6 +26,7 @@ type CreateSpaceRequest struct {
 }
 
 type UpdateProjectRequest struct {
+	Handle        *string         `json:"handle,omitempty"`
 	Name          *string         `json:"name,omitempty"`
 	RootPath      *string         `json:"root_path,omitempty"`
 	RepositoryURL *string         `json:"repository_url,omitempty"`
@@ -35,7 +36,8 @@ type UpdateProjectRequest struct {
 }
 
 func (r UpdateProjectRequest) HasChanges() bool {
-	return r.Name != nil ||
+	return r.Handle != nil ||
+		r.Name != nil ||
 		r.RootPath != nil ||
 		r.RepositoryURL != nil ||
 		r.Description != nil ||
@@ -57,6 +59,7 @@ type DeleteSpaceRequest struct {
 
 type ScopeResponse struct {
 	ID            string          `json:"id"`
+	Handle        string          `json:"handle"`
 	Name          string          `json:"name"`
 	Kind          string          `json:"kind"`
 	Visibility    string          `json:"visibility"`
@@ -88,6 +91,7 @@ type DeleteSpaceResponse struct {
 func toScopeResponse(scope *Scope) ScopeResponse {
 	response := ScopeResponse{
 		ID:            scope.ID(),
+		Handle:        scope.Handle(),
 		Name:          scope.Name(),
 		Kind:          scope.Kind(),
 		Visibility:    scope.Visibility(),

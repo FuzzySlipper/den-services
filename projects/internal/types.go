@@ -22,18 +22,23 @@ const (
 )
 
 var (
-	ErrScopeNotFound        = errors.New("scope not found")                         //nolint:gochecknoglobals
-	ErrInvalidScope         = errors.New("invalid scope")                           //nolint:gochecknoglobals
-	ErrInvalidKind          = errors.New("invalid kind")                            //nolint:gochecknoglobals
-	ErrInvalidVisibility    = errors.New("invalid visibility")                      //nolint:gochecknoglobals
-	ErrMissingID            = errors.New("id is required")                          //nolint:gochecknoglobals
-	ErrMissingName          = errors.New("name is required")                        //nolint:gochecknoglobals
-	ErrArchivedScopeWrite   = errors.New("scope is archived")                       //nolint:gochecknoglobals
-	ErrDuplicateScope       = errors.New("scope already exists")                    //nolint:gochecknoglobals
-	ErrEmptyPatch           = errors.New("patch has no mutable fields")             //nolint:gochecknoglobals
-	ErrProtectedScope       = errors.New("scope is protected")                      //nolint:gochecknoglobals
-	ErrInvalidRepositoryURL = errors.New("repository_url must be a Git remote URL") //nolint:gochecknoglobals
+	ErrScopeNotFound        = errors.New("scope not found")                                                                                 //nolint:gochecknoglobals
+	ErrInvalidScope         = errors.New("invalid scope")                                                                                   //nolint:gochecknoglobals
+	ErrInvalidKind          = errors.New("invalid kind")                                                                                    //nolint:gochecknoglobals
+	ErrInvalidVisibility    = errors.New("invalid visibility")                                                                              //nolint:gochecknoglobals
+	ErrMissingID            = errors.New("id is required")                                                                                  //nolint:gochecknoglobals
+	ErrMissingName          = errors.New("name is required")                                                                                //nolint:gochecknoglobals
+	ErrArchivedScopeWrite   = errors.New("scope is archived")                                                                               //nolint:gochecknoglobals
+	ErrDuplicateScope       = errors.New("scope already exists")                                                                            //nolint:gochecknoglobals
+	ErrEmptyPatch           = errors.New("patch has no mutable fields")                                                                     //nolint:gochecknoglobals
+	ErrProtectedScope       = errors.New("scope is protected")                                                                              //nolint:gochecknoglobals
+	ErrInvalidRepositoryURL = errors.New("repository_url must be a Git remote URL")                                                         //nolint:gochecknoglobals
+	ErrInvalidHandle        = errors.New("handle must be 1-64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit") //nolint:gochecknoglobals
+	ErrHandleTaken          = errors.New("handle is already used by another scope's id or handle")                                          //nolint:gochecknoglobals
 )
+
+// maxHandleLength bounds a handle; ids and handles share one namespace.
+const maxHandleLength = 64
 
 type ServiceError struct {
 	err    error
@@ -73,12 +78,17 @@ func notFound(id string) error {
 	return NewServiceError(fmt.Errorf("%w: %s", ErrScopeNotFound, id), "scope_not_found", http.StatusNotFound)
 }
 
+func handleTaken(ref string) error {
+	return conflict(fmt.Errorf("%w: %s", ErrHandleTaken, ref), "handle_taken")
+}
+
 func conflict(err error, code string) error {
 	return NewServiceError(err, code, http.StatusConflict)
 }
 
 type Scope struct {
 	id            string
+	handle        string
 	name          string
 	kind          string
 	visibility    string
@@ -93,7 +103,9 @@ type Scope struct {
 }
 
 type NewScopeParams struct {
-	ID            string
+	ID string
+	// Handle is the scope's alias; empty, or equal to ID, means the handle is the ID.
+	Handle        string
 	Name          string
 	Kind          string
 	Visibility    string
@@ -115,6 +127,10 @@ func NewScope(params NewScopeParams) (*Scope, error) {
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
 		return nil, ErrMissingName
+	}
+	handle, err := normalizeHandle(id, params.Handle)
+	if err != nil {
+		return nil, err
 	}
 	kind := defaultKind(params.Kind)
 	if !validKind(kind) {
@@ -139,6 +155,7 @@ func NewScope(params NewScopeParams) (*Scope, error) {
 	settingsJSON := append([]byte(nil), params.SettingsJSON...)
 	return &Scope{
 		id:            id,
+		handle:        handle,
 		name:          name,
 		kind:          kind,
 		visibility:    visibility,
@@ -155,6 +172,20 @@ func NewScope(params NewScopeParams) (*Scope, error) {
 
 func (s *Scope) ID() string {
 	return s.id
+}
+
+// Handle is the alias shown and accepted in place of the id: the custom handle
+// when one is set, otherwise the id.
+func (s *Scope) Handle() string {
+	if s.handle == "" {
+		return s.id
+	}
+	return s.handle
+}
+
+// CustomHandle is the stored handle, empty when the handle is the id.
+func (s *Scope) CustomHandle() string {
+	return s.handle
 }
 
 func (s *Scope) Name() string {
@@ -323,6 +354,34 @@ func validSCPStyleRepositoryURL(repositoryURL string) bool {
 	}
 	if strings.ContainsAny(remotePath, " \t\r\n?#\\") || strings.Trim(remotePath, "/") == "" {
 		return false
+	}
+	return true
+}
+
+// normalizeHandle trims and validates a handle. A handle equal to the id is
+// stored as no handle, so clearing and setting it back to the id are the same.
+func normalizeHandle(id string, handle string) (string, error) {
+	handle = strings.TrimSpace(handle)
+	if handle == "" || handle == id {
+		return "", nil
+	}
+	if !validHandle(handle) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidHandle, handle)
+	}
+	return handle, nil
+}
+
+func validHandle(handle string) bool {
+	if len(handle) == 0 || len(handle) > maxHandleLength {
+		return false
+	}
+	for index, char := range handle {
+		switch {
+		case char >= 'a' && char <= 'z', char >= '0' && char <= '9':
+		case index > 0 && (char == '-' || char == '_' || char == '.'):
+		default:
+			return false
+		}
 	}
 	return true
 }

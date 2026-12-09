@@ -2221,12 +2221,20 @@
       "name": "create_orchestrator_lease"
     },
     {
-      "description": "Update mutable metadata fields for an existing project. Only fields explicitly provided (non-null) are changed; empty root_path and repository_url clear those fields.",
+      "description": "Update mutable metadata fields for an existing project. Only fields explicitly provided (non-null) are changed; empty root_path and repository_url clear those fields. Every project_id argument accepts the project's handle as well as its id.",
       "execution": {
         "taskSupport": "optional"
       },
       "inputSchema": {
         "properties": {
+          "handle": {
+            "default": null,
+            "description": "Short alias shown and accepted in place of the project id (lowercase letters, digits, '.', '_' or '-'). The id stays the stored key. Set to an empty string or to the id to clear it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "description": {
             "default": null,
             "description": "Updated description (optional).",

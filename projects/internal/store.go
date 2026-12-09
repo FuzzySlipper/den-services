@@ -28,9 +28,21 @@ func (s *Store) Ping(ctx context.Context) error {
 }
 
 func (s *Store) CreateScope(ctx context.Context, scope *Scope) (*Scope, error) {
-	created, err := scanScope(s.pool.QueryRow(
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("creating scope %s: %w", scope.ID(), err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// A new id must not shadow another scope's handle, nor its handle anything.
+	for _, ref := range []string{scope.ID(), scope.CustomHandle()} {
+		if err := checkRefFree(ctx, tx, scope.ID(), ref); err != nil {
+			return nil, err
+		}
+	}
+	created, err := scanScope(tx.QueryRow(
 		ctx, createScopeSQL,
 		scope.ID(),
+		emptyToNil(scope.CustomHandle()),
 		scope.Name(),
 		scope.Kind(),
 		scope.Visibility(),
@@ -48,6 +60,9 @@ func (s *Store) CreateScope(ctx context.Context, scope *Scope) (*Scope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating scope %s: %w", scope.ID(), err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("creating scope %s: %w", scope.ID(), err)
+	}
 	return created, nil
 }
 
@@ -62,6 +77,17 @@ func (s *Store) GetScope(ctx context.Context, id string) (*Scope, error) {
 	return scope, nil
 }
 
+func (s *Store) ResolveScope(ctx context.Context, ref string) (*Scope, error) {
+	scope, err := scanScope(s.pool.QueryRow(ctx, resolveScopeSQL, ref))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, notFound(ref)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolving scope %s: %w", ref, err)
+	}
+	return scope, nil
+}
+
 func (s *Store) ListScopes(ctx context.Context, query ListScopesQuery) ([]*Scope, error) {
 	rows, err := s.pool.Query(ctx, listScopesSQL, emptyToNil(query.Kind), query.IncludeHidden, query.IncludeArchived)
 	if err != nil {
@@ -72,7 +98,17 @@ func (s *Store) ListScopes(ctx context.Context, query ListScopesQuery) ([]*Scope
 }
 
 func (s *Store) UpdateScope(ctx context.Context, id string, patch ScopePatch, updatedAt time.Time) (*Scope, error) {
-	scope, err := scanScope(s.pool.QueryRow(
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("updating scope %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if patch.Handle != nil && *patch.Handle != "" {
+		if err := checkRefFree(ctx, tx, id, *patch.Handle); err != nil {
+			return nil, err
+		}
+	}
+	scope, err := scanScope(tx.QueryRow(
 		ctx, updateScopeSQL,
 		id,
 		patch.Name,
@@ -83,14 +119,45 @@ func (s *Store) UpdateScope(ctx context.Context, id string, patch ScopePatch, up
 		patch.HasSettings,
 		jsonOrNil(patch.SettingsJSON),
 		updatedAt,
+		patch.Handle,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, notFound(id)
 	}
+	if isUniqueViolation(err) {
+		return nil, handleTaken(stringOrEmpty(patch.Handle))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("updating scope %s: %w", id, err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("updating scope %s: %w", id, err)
+	}
 	return scope, nil
+}
+
+// checkRefFree fails when ref is already another scope's id or handle. The
+// unique handle index backs this up against a concurrent writer.
+func checkRefFree(ctx context.Context, tx pgx.Tx, selfID string, ref string) error {
+	if ref == "" {
+		return nil
+	}
+	var owner string
+	err := tx.QueryRow(ctx, refOwnerSQL, selfID, ref).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking ref %s: %w", ref, err)
+	}
+	return handleTaken(ref)
+}
+
+func stringOrEmpty(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 // UpdateCrewNotify applies edit to the stored crew_notify under a row lock, so
@@ -174,6 +241,7 @@ func scanScopes(rows pgx.Rows) ([]*Scope, error) {
 
 func scanScope(row rowScanner) (*Scope, error) {
 	var id string
+	var handle *string
 	var name string
 	var kind string
 	var visibility string
@@ -187,6 +255,7 @@ func scanScope(row rowScanner) (*Scope, error) {
 	var updatedAt time.Time
 	if err := row.Scan(
 		&id,
+		&handle,
 		&name,
 		&kind,
 		&visibility,
@@ -207,6 +276,7 @@ func scanScope(row rowScanner) (*Scope, error) {
 	}
 	return NewScope(NewScopeParams{
 		ID:            id,
+		Handle:        nilToString(handle),
 		Name:          name,
 		Kind:          kind,
 		Visibility:    visibility,
@@ -248,20 +318,34 @@ func isUniqueViolation(err error) bool {
 }
 
 const scopeColumns = `
-id, name, kind, visibility, owner, root_path, repository_url, description, settings_json,
+id, handle, name, kind, visibility, owner, root_path, repository_url, description, settings_json,
 crew_notify_json, created_at, updated_at`
 
 const createScopeSQL = `
 insert into den_projects.projects (
-	id, name, kind, visibility, owner, root_path, repository_url, description, settings_json, created_at, updated_at
+	id, handle, name, kind, visibility, owner, root_path, repository_url, description, settings_json, created_at, updated_at
 )
-values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 returning ` + scopeColumns
 
 const getScopeSQL = `
 select ` + scopeColumns + `
 from den_projects.projects
 where id = $1`
+
+const resolveScopeSQL = `
+select ` + scopeColumns + `
+from den_projects.projects
+where id = $1 or handle = $1
+order by (id = $1) desc
+limit 1`
+
+const refOwnerSQL = `
+select id
+from den_projects.projects
+where id <> $1
+  and (id = $2 or handle = $2)
+limit 1`
 
 const listScopesSQL = `
 select ` + scopeColumns + `
@@ -279,7 +363,8 @@ set name = coalesce($2, name),
     description = case when $5::text is null then description when $5::text = '' then null else $5::text end,
     owner = case when $6::text is null then owner when $6::text = '' then null else $6::text end,
     settings_json = case when $7::boolean then $8::jsonb else settings_json end,
-    updated_at = $9
+    updated_at = $9,
+    handle = case when $10::text is null then handle when $10::text = '' then null else $10::text end
 where id = $1
 returning ` + scopeColumns
 

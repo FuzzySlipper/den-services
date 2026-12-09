@@ -26,6 +26,11 @@ func (s *memoryStore) CreateScope(_ context.Context, scope *Scope) (*Scope, erro
 	if _, exists := s.scopes[scope.ID()]; exists {
 		return nil, conflict(ErrDuplicateScope, "scope_already_exists")
 	}
+	for _, ref := range []string{scope.ID(), scope.CustomHandle()} {
+		if s.refTakenLocked(scope.ID(), ref) {
+			return nil, handleTaken(ref)
+		}
+	}
 	clone := cloneScope(scope)
 	s.scopes[clone.ID()] = clone
 	return cloneScope(clone), nil
@@ -39,6 +44,32 @@ func (s *memoryStore) GetScope(_ context.Context, id string) (*Scope, error) {
 		return nil, notFound(id)
 	}
 	return cloneScope(scope), nil
+}
+
+func (s *memoryStore) ResolveScope(_ context.Context, ref string) (*Scope, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if scope, ok := s.scopes[ref]; ok {
+		return cloneScope(scope), nil
+	}
+	for _, scope := range s.scopes {
+		if scope.CustomHandle() == ref {
+			return cloneScope(scope), nil
+		}
+	}
+	return nil, notFound(ref)
+}
+
+func (s *memoryStore) refTakenLocked(selfID string, ref string) bool {
+	if ref == "" {
+		return false
+	}
+	for id, scope := range s.scopes {
+		if id != selfID && (id == ref || scope.CustomHandle() == ref) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *memoryStore) ListScopes(_ context.Context, query ListScopesQuery) ([]*Scope, error) {
@@ -72,6 +103,7 @@ func (s *memoryStore) UpdateScope(_ context.Context, id string, patch ScopePatch
 	}
 	params := NewScopeParams{
 		ID:            scope.ID(),
+		Handle:        scope.CustomHandle(),
 		Name:          scope.Name(),
 		Kind:          scope.Kind(),
 		Visibility:    scope.Visibility(),
@@ -83,6 +115,12 @@ func (s *memoryStore) UpdateScope(_ context.Context, id string, patch ScopePatch
 		CrewNotify:    scope.CrewNotify(),
 		CreatedAt:     scope.CreatedAt(),
 		UpdatedAt:     updatedAt,
+	}
+	if patch.Handle != nil {
+		if s.refTakenLocked(id, *patch.Handle) {
+			return nil, handleTaken(*patch.Handle)
+		}
+		params.Handle = *patch.Handle
 	}
 	if patch.Name != nil {
 		params.Name = *patch.Name
@@ -119,6 +157,7 @@ func (s *memoryStore) UpdateVisibility(_ context.Context, id string, visibility 
 	}
 	updated, err := NewScope(NewScopeParams{
 		ID:            scope.ID(),
+		Handle:        scope.CustomHandle(),
 		Name:          scope.Name(),
 		Kind:          scope.Kind(),
 		Visibility:    visibility,
@@ -151,6 +190,7 @@ func (s *memoryStore) UpdateCrewNotify(_ context.Context, id string, edit func(C
 	}
 	updated, err := NewScope(NewScopeParams{
 		ID:            scope.ID(),
+		Handle:        scope.CustomHandle(),
 		Name:          scope.Name(),
 		Kind:          scope.Kind(),
 		Visibility:    scope.Visibility(),
@@ -184,6 +224,7 @@ func (s *memoryStore) DeleteScope(_ context.Context, id string) (*Scope, error) 
 func cloneScope(scope *Scope) *Scope {
 	clone, err := NewScope(NewScopeParams{
 		ID:            scope.ID(),
+		Handle:        scope.CustomHandle(),
 		Name:          scope.Name(),
 		Kind:          scope.Kind(),
 		Visibility:    scope.Visibility(),

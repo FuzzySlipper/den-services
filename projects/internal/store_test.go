@@ -2,6 +2,7 @@ package projects
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -61,6 +62,27 @@ func TestPostgresStoreScopeLifecycle(t *testing.T) {
 	}
 	if updated.RootPath() != "" || updated.RepositoryURL() != "" {
 		t.Fatalf("updated paths = root_path:%q repository_url:%q", updated.RootPath(), updated.RepositoryURL())
+	}
+	handle := id + "-alias"
+	aliased, err := store.UpdateScope(ctx, created.ID(), ScopePatch{Handle: &handle}, fixedClock().Add(80*time.Second))
+	if err != nil {
+		t.Fatalf("UpdateScope(handle) error = %v", err)
+	}
+	if aliased.Handle() != handle {
+		t.Fatalf("handle = %q, want %q", aliased.Handle(), handle)
+	}
+	for _, ref := range []string{handle, created.ID()} {
+		resolved, err := store.ResolveScope(ctx, ref)
+		if err != nil || resolved.ID() != created.ID() {
+			t.Fatalf("ResolveScope(%q) = %v, %v", ref, resolved, err)
+		}
+	}
+	shadow, err := NewScope(NewScopeParams{ID: handle, Name: "Shadow", CreatedAt: fixedClock(), UpdatedAt: fixedClock()})
+	if err != nil {
+		t.Fatalf("NewScope(shadow) error = %v", err)
+	}
+	if _, err := store.CreateScope(ctx, shadow); !errors.Is(err, ErrHandleTaken) {
+		t.Fatalf("CreateScope(id = existing handle) error = %v, want ErrHandleTaken", err)
 	}
 	notified, err := store.UpdateCrewNotify(ctx, created.ID(), func(current CrewNotify) (CrewNotify, error) {
 		return UpdateCrewNotifyRequest{Add: []CrewNotifyTarget{{Address: "projects-store.lead"}}}.apply(current)

@@ -30,6 +30,8 @@ func TestLocatorComposesProjectSummary(t *testing.T) {
 		case "/v1/projects/den-services/messages/unread-count":
 			sawUnreadQuery = r.URL.RawQuery
 			_, _ = w.Write([]byte(`{"unread_message_count":17}`))
+		case "/v1/scope-refs/den-services", "/v1/scope-refs/assistant-home":
+			http.NotFound(w, r) // no handle lookup needed: the id passes through
 		default:
 			t.Fatalf("unexpected request path %s", r.URL.String())
 		}
@@ -83,6 +85,8 @@ func TestLocatorComposesSpaceSummary(t *testing.T) {
 			_, _ = w.Write([]byte(`[]`))
 		case "/v1/projects/assistant-home/messages/unread-count":
 			_, _ = w.Write([]byte(`{"unread_message_count":0}`))
+		case "/v1/scope-refs/den-services", "/v1/scope-refs/assistant-home":
+			http.NotFound(w, r) // no handle lookup needed: the id passes through
 		default:
 			t.Fatalf("unexpected request path %s", r.URL.String())
 		}
@@ -116,6 +120,8 @@ func TestProjectSummaryFailsClosedWhenMessagesUnavailable(t *testing.T) {
 			_, _ = w.Write([]byte(`[]`))
 		case "/v1/projects/den-services/messages/unread-count":
 			http.Error(w, "messages down", http.StatusBadGateway)
+		case "/v1/scope-refs/den-services", "/v1/scope-refs/assistant-home":
+			http.NotFound(w, r) // no handle lookup needed: the id passes through
 		default:
 			t.Fatalf("unexpected request path %s", r.URL.String())
 		}

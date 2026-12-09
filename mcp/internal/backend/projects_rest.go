@@ -17,6 +17,7 @@ type projectsToolArguments struct {
 	ID              string          `json:"id"`
 	ProjectID       string          `json:"project_id"`
 	SpaceID         string          `json:"space_id"`
+	Handle          *string         `json:"handle"`
 	Name            *string         `json:"name"`
 	Kind            string          `json:"kind"`
 	Visibility      string          `json:"visibility"`
@@ -48,6 +49,7 @@ type createProjectBody struct {
 }
 
 type updateProjectBody struct {
+	Handle        *string         `json:"handle,omitempty"`
 	Name          *string         `json:"name,omitempty"`
 	RootPath      *string         `json:"root_path,omitempty"`
 	RepositoryURL *string         `json:"repository_url,omitempty"`
@@ -159,6 +161,7 @@ func projectsRESTRequestBody(operation string, arguments projectsToolArguments) 
 		})
 	case "update_project":
 		return json.Marshal(updateProjectBody{
+			Handle:        arguments.Handle,
 			Name:          arguments.Name,
 			RootPath:      arguments.RootPath,
 			RepositoryURL: arguments.RepositoryURL,
