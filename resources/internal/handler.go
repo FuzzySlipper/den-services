@@ -13,6 +13,7 @@ type ResourcesUseCases interface {
 	RegisterHost(ctx context.Context, id string, request RegisterHostRequest) (HostResponse, error)
 	ReportTelemetry(ctx context.Context, id string, request TelemetryRequest) error
 	ReportApps(ctx context.Context, id string, request AppsRequest) error
+	UnloadModel(ctx context.Context, hostID string, appName string, request UnloadModelRequest) error
 	PutSettings(ctx context.Context, request SettingsRequest) error
 	UpsertResource(ctx context.Context, request ResourceRequest) (ResourceResponse, error)
 	Resources(ctx context.Context) ([]ResourceResponse, error)
@@ -32,6 +33,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/resources/hosts/{host_id}", h.registerHost)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/telemetry", h.telemetry)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps", h.apps)
+	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps/{app_name}/unload", h.unloadModel)
 	mux.HandleFunc("PUT /v1/resources/settings", h.settings)
 	mux.HandleFunc("GET /v1/resources/directory", h.directory)
 	mux.HandleFunc("POST /v1/resources/directory", h.upsertResource)
@@ -74,6 +76,15 @@ func (h *Handler) apps(w http.ResponseWriter, r *http.Request) {
 	if decode(w, r, &request) {
 		respond(w, func() (OKResponse, error) {
 			return OKResponse{OK: true}, h.service.ReportApps(r.Context(), r.PathValue("host_id"), request)
+		})
+	}
+}
+
+func (h *Handler) unloadModel(w http.ResponseWriter, r *http.Request) {
+	var request UnloadModelRequest
+	if decode(w, r, &request) {
+		respond(w, func() (OKResponse, error) {
+			return OKResponse{OK: true}, h.service.UnloadModel(r.Context(), r.PathValue("host_id"), r.PathValue("app_name"), request)
 		})
 	}
 }

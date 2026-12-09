@@ -23,11 +23,13 @@ The API is in [resources-api-contract.md](resources-api-contract.md).
 
 ## How it fits together
 
-The service is passive. It never polls or reaches any host.
+The service does not poll hosts. When someone explicitly requests a named
+Lemonade model unload from the page, it forwards that request to the selected
+server synchronously; app observations are never commands.
 `den-tool resources collect` runs on den-agents, which has the SSH access, and
 every `poll_seconds` (20s) it does four things:
 
-1. **Registers each configured host.** Its name, role, access, note and page
+1. **Registers each configured host.** Its name, LAN address, role, access, note and page
    order come from the collector config.
 2. **Probes each machine read-only:**
    - `local` and `ssh` hosts run the embedded `resources_probe/probe.py`
@@ -39,7 +41,10 @@ every `poll_seconds` (20s) it does four things:
      presence.
 3. **Probes apps.** For `comfy` apps it reads the ComfyUI `/queue`: running
    and queued jobs, with their node types. For `health` apps it checks HTTP
-   readiness only, so their queue stays unknown.
+   readiness only, so their queue stays unknown. For `lemonade` apps it
+   reads `/api/v1/health`, including every loaded model. A failed probe is
+   unknown, not an empty model list. The current configured servers are on
+   den-nimo and den-m5, port 13305.
 4. **Mirrors Workbench request files.** Queued and running request files
    become `workbench` work rows, timestamped with the file's modification
    time. A finished file closes only a row the ledger already shows as
@@ -49,7 +54,9 @@ A failed probe records its error and keeps the last good values. After
 `stale_after` (90s) a host shows `unknown`, never quiet.
 
 Add or change a host by editing `deployment/resources-collect/den-agents.json`,
-then rerun `scripts/install-resources-collect.sh`. Add or change resources
+then rerun `scripts/install-resources-collect.sh`. Each `address` is a
+configured LAN address, visible even if the machine is offline; update it
+when a machine moves. Add or change resources
 through the page, `den-tool resources register FILE`, `touch` or `maintain`.
 The directory lives in the service, not the config.
 

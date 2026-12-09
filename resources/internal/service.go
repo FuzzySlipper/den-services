@@ -20,10 +20,11 @@ type Service struct {
 	store      *Store
 	now        func() time.Time
 	staleAfter time.Duration
+	lemonade   *http.Client
 }
 
-func NewService(store *Store, now func() time.Time, staleAfter time.Duration) *Service {
-	return &Service{store: store, now: now, staleAfter: staleAfter}
+func NewService(store *Store, now func() time.Time, staleAfter time.Duration, lemonade *http.Client) *Service {
+	return &Service{store: store, now: now, staleAfter: staleAfter, lemonade: lemonade}
 }
 
 // Hosts
@@ -44,6 +45,9 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 		}
 		host.Name = firstNonEmpty(request.Name, id)
 		host.Role, host.Access, host.Note, host.Position = request.Role, request.Access, request.Note, request.Position
+		if request.Address != nil {
+			host.Address = *request.Address
+		}
 		host.UpdatedAt = now
 		saved = host
 		return tx.PutHost(host)
@@ -563,7 +567,7 @@ func (s *Service) hostResponse(host *Host, work []*Work, now time.Time) HostResp
 		telemetry = json.RawMessage("null")
 	}
 	return HostResponse{
-		ID: host.ID, Name: host.Name, Role: host.Role, Access: host.Access, Note: host.Note, Position: host.Position,
+		ID: host.ID, Name: host.Name, Role: host.Role, Access: host.Access, Address: host.Address, Note: host.Note, Position: host.Position,
 		Status: string(status), Stale: stale, Error: hostError, AttemptedAt: host.AttemptedAt,
 		SampledAt: host.SampledAt, ReceivedAt: host.ReceivedAt, Telemetry: telemetry, Apps: apps,
 		AppsCheckedAt: host.AppsCheckedAt,

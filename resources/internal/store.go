@@ -131,7 +131,7 @@ on conflict (key) do update set value = excluded.value`, key, value)
 
 // Hosts
 
-const hostColumns = `host_id, name, role, access, note, position, telemetry, error, attempted_at, sampled_at,
+const hostColumns = `host_id, name, role, access, address, note, position, telemetry, error, attempted_at, sampled_at,
     received_at, apps, apps_checked_at, created_at, updated_at`
 
 func (t *Tx) PutHost(host *Host) error {
@@ -144,12 +144,12 @@ func (t *Tx) PutHost(host *Host) error {
 		telemetry = sql.NullString{String: string(host.Telemetry), Valid: true}
 	}
 	_, err = t.tx.ExecContext(t.ctx, `insert into hosts (`+hostColumns+`)
-values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-on conflict (host_id) do update set name = excluded.name, role = excluded.role, access = excluded.access,
+values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+on conflict (host_id) do update set name = excluded.name, role = excluded.role, access = excluded.access, address = excluded.address,
     note = excluded.note, position = excluded.position, telemetry = excluded.telemetry, error = excluded.error,
     attempted_at = excluded.attempted_at, sampled_at = excluded.sampled_at, received_at = excluded.received_at,
     apps = excluded.apps, apps_checked_at = excluded.apps_checked_at, updated_at = excluded.updated_at`,
-		host.ID, host.Name, host.Role, host.Access, host.Note, host.Position, telemetry, optionalString(host.Error),
+		host.ID, host.Name, host.Role, host.Access, host.Address, host.Note, host.Position, telemetry, optionalString(host.Error),
 		formatOptionalTime(host.AttemptedAt), formatOptionalTime(host.SampledAt), formatOptionalTime(host.ReceivedAt),
 		string(apps), formatOptionalTime(host.AppsCheckedAt), formatTime(host.CreatedAt), formatTime(host.UpdatedAt))
 	if err != nil {
@@ -182,7 +182,7 @@ func (t *Tx) queryHosts(query string, args ...any) ([]*Host, error) {
 		var host Host
 		var telemetry, hostError, attemptedAt, sampledAt, receivedAt, appsCheckedAt sql.NullString
 		var apps, createdAt, updatedAt string
-		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Note, &host.Position, &telemetry,
+		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Address, &host.Note, &host.Position, &telemetry,
 			&hostError, &attemptedAt, &sampledAt, &receivedAt, &apps, &appsCheckedAt, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scanning host: %w", err)
 		}

@@ -9,9 +9,10 @@ the asset-pipeline Resource Board (task 10487). It keeps:
   with their sharing notes and lifecycle;
 - **work ledger:** advisory check-ins and job reports.
 
-Claims are advisory. The service never starts, stops or schedules anything,
-and it never polls. `den-tool resources collect` on den-agents probes the
-hosts and pushes what it finds (see [resources-operations.md](resources-operations.md)).
+Claims are advisory. The service does not schedule work or poll hosts. It can
+forward an explicit request to unload a named Lemonade model; recorded app
+observations are never replayed as commands. `den-tool resources collect` on
+den-agents probes the hosts and pushes what it finds (see [resources-operations.md](resources-operations.md)).
 
 | Where | URL |
 |---|---|
@@ -24,7 +25,8 @@ Conventions:
 - Times are RFC 3339 UTC strings, and a time that was never recorded is `null`.
 - Errors use the den-services envelope `{"error":{"code","message"}}`. Codes:
   - 400 `validation_failed`;
-  - 404 `host_not_found`, `resource_not_found`, `work_not_found`.
+  - 404 `host_not_found`, `app_not_found`, `resource_not_found`, `work_not_found`;
+  - 502 `lemonade_error` when the selected server cannot complete or confirm an unload.
 - IDs are 1–128 characters of letters, digits and `._:@-`, starting with a
   letter or digit. A work row's `id` is assigned by the service.
 
@@ -58,7 +60,7 @@ The `counts` fields are as follows:
 ```json
 {
   "id": "den-m5", "name": "den-m5", "role": "Strix Halo · ComfyUI, training",
-  "access": "ssh den-m5", "note": "…", "position": 2,
+  "access": "ssh den-m5", "address": "192.168.1.24", "note": "…", "position": 2,
   "status": "working",
   "stale": false,
   "error": null,
@@ -89,7 +91,10 @@ The `counts` fields are as follows:
  "error": null, "checked_at": "…", "stale": false}
 ```
 
-`kind:"health"` apps have `running`/`queued` `null`: health is known, the
+A `kind:"lemonade"` app has `lemonade: {"models": ["model-id"],
+"version": "…"}` when its health probe succeeds. An empty `models` list means
+none are loaded; absent status or a failed probe means unknown. The port is
+in the app URL. `kind:"health"` apps have `running`/`queued` `null`: health is known, the
 queue is not.
 
 **Telemetry**: the probe snapshot is passed through unchanged (the schema of
@@ -209,11 +214,20 @@ is returned unchanged.
   resource's own `host` is accepted, but a different `host` is refused: it
   cannot move to another machine.
 
+### `POST /v1/resources/hosts/{host_id}/apps/{app_name}/unload`
+
+`{"model_name":"model-id"}` forwards one explicit request to the registered
+Lemonade app. An empty name is rejected because Lemonade interprets it as a
+request to unload every model. A successful response is `{"ok":true}`; the
+next collector probe reports the resulting model state. Unload may affect
+other clients using the model. This action is synchronous and never persisted
+as work to be replayed.
+
 ### Host collection (den-tool resources collect)
 
 | Route | Body |
 |---|---|
-| `PUT /v1/resources/hosts/{id}` | `{"name","role","access","note","position"}`. Registers or updates a host, and keeps its telemetry |
+| `PUT /v1/resources/hosts/{id}` | `{"name","role","access","address","note","position"}`. Registers or updates a host, and keeps its telemetry. An omitted address retains the prior value |
 | `POST /v1/resources/hosts/{id}/telemetry` | `{"telemetry": {…}}` or `{"error": "…"}`. A snapshot also updates `path_present` and observed activity for that host's resources |
 | `POST /v1/resources/hosts/{id}/apps` | `{"apps": [App without checked_at/stale]}`. Each named resource must belong to this host, or the report is refused. Running comfy apps mark their `resources` as observed |
 | `PUT /v1/resources/settings` | `{"poll_seconds": 20}`. Lets the collector publish its cadence for display |

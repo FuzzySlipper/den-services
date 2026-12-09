@@ -7,11 +7,12 @@ import (
 
 // RegisterHostRequest is the body of PUT /v1/resources/hosts/{host_id}.
 type RegisterHostRequest struct {
-	Name     string `json:"name"`
-	Role     string `json:"role"`
-	Access   string `json:"access"`
-	Note     string `json:"note"`
-	Position int    `json:"position"`
+	Name     string  `json:"name"`
+	Role     string  `json:"role"`
+	Access   string  `json:"access"`
+	Address  *string `json:"address"`
+	Note     string  `json:"note"`
+	Position int     `json:"position"`
 }
 
 // TelemetryRequest is a probe snapshot or the reason collection failed.
@@ -75,6 +76,7 @@ type HostResponse struct {
 	Name          string          `json:"name"`
 	Role          string          `json:"role"`
 	Access        string          `json:"access"`
+	Address       string          `json:"address"`
 	Note          string          `json:"note"`
 	Position      int             `json:"position"`
 	Status        string          `json:"status"`
@@ -207,4 +209,9 @@ func toWorkResponses(found []*Work, now time.Time) []WorkResponse {
 		responses = append(responses, toWorkResponse(w, now))
 	}
 	return responses
+}
+
+// UnloadModelRequest identifies exactly one model; an empty name would make Lemonade unload all models.
+type UnloadModelRequest struct {
+	ModelName string `json:"model_name"`
 }

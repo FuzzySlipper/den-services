@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func newTestService(t *testing.T) (*Service, *fakeClock) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	clock := &fakeClock{now: utc("2026-10-29T20:00:00Z")}
-	service := NewService(store, clock.Now, 90*time.Second)
+	service := NewService(store, clock.Now, 90*time.Second, http.DefaultClient)
 	ctx := context.Background()
 	for i, id := range []string{"den-m5", "den-nimo"} {
 		if _, err := service.RegisterHost(ctx, id, RegisterHostRequest{Name: id, Position: i}); err != nil {

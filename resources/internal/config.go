@@ -11,17 +11,19 @@ import (
 
 type (
 	Config struct {
-		BindAddr     string
-		DatabasePath string
-		HTTP         HTTPConfig
-		StaleAfter   time.Duration
+		BindAddr        string
+		DatabasePath    string
+		HTTP            HTTPConfig
+		StaleAfter      time.Duration
+		LemonadeTimeout time.Duration
 	}
 	HTTPConfig struct{ ReadHeaderTimeout time.Duration }
 	configFile struct {
-		BindAddr     string         `yaml:"bind_addr"`
-		DatabasePath string         `yaml:"database_path"`
-		HTTP         httpConfigFile `yaml:"http"`
-		StaleAfter   string         `yaml:"stale_after"`
+		BindAddr        string         `yaml:"bind_addr"`
+		DatabasePath    string         `yaml:"database_path"`
+		HTTP            httpConfigFile `yaml:"http"`
+		StaleAfter      string         `yaml:"stale_after"`
+		LemonadeTimeout string         `yaml:"lemonade_timeout"`
 	}
 	httpConfigFile struct {
 		ReadHeaderTimeout string `yaml:"read_header_timeout"`
@@ -47,9 +49,16 @@ func LoadConfigFromPath(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parsing stale_after: %w", err)
 	}
+	lemonadeTimeout := 10 * time.Second
+	if file.LemonadeTimeout != "" {
+		lemonadeTimeout, err = time.ParseDuration(file.LemonadeTimeout)
+		if err != nil || lemonadeTimeout <= 0 {
+			return nil, errors.New("lemonade_timeout must be a positive duration")
+		}
+	}
 	cfg := &Config{
 		BindAddr: file.BindAddr, DatabasePath: file.DatabasePath,
-		HTTP: HTTPConfig{ReadHeaderTimeout: readHeaderTimeout}, StaleAfter: staleAfter,
+		HTTP: HTTPConfig{ReadHeaderTimeout: readHeaderTimeout}, StaleAfter: staleAfter, LemonadeTimeout: lemonadeTimeout,
 	}
 	switch {
 	case cfg.BindAddr == "":

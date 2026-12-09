@@ -15,7 +15,8 @@
         "/run/docker.sock"
       ],
       "access": "Local shell on den-agents",
-      "note": "Accepted assets stay in their requesting repository."
+      "note": "Accepted assets stay in their requesting repository.",
+      "address": "192.168.1.10"
     },
     {
       "id": "den-k8",
@@ -29,7 +30,8 @@
         "/home"
       ],
       "access": "ssh den-k8",
-      "note": "Build on local disk. The den-agents NFS mount is a source for Git commits."
+      "note": "Build on local disk. The den-agents NFS mount is a source for Git commits.",
+      "address": "192.168.1.22"
     },
     {
       "id": "den-nimo",
@@ -55,10 +57,17 @@
             "nimo-comfy",
             "nimo-models"
           ]
+        },
+        {
+          "name": "Lemonade",
+          "kind": "lemonade",
+          "url": "http://192.168.1.23:13305",
+          "resources": []
         }
       ],
       "note": "Unified memory. Ubuntu 26.10, provisioned by server-access strix-halo/provision; ComfyUI installs from strix-halo/comfy specs.",
-      "timeout": 40
+      "timeout": 40,
+      "address": "192.168.1.23"
     },
     {
       "id": "den-m5",
@@ -84,9 +93,16 @@
             "m5-comfy",
             "m5-models"
           ]
+        },
+        {
+          "name": "Lemonade",
+          "kind": "lemonade",
+          "url": "http://192.168.1.24:13305",
+          "resources": []
         }
       ],
-      "note": "Unified memory. Ubuntu 26.10, provisioned by server-access strix-halo/provision; ComfyUI installs from strix-halo/comfy specs."
+      "note": "Unified memory. Ubuntu 26.10, provisioned by server-access strix-halo/provision; ComfyUI installs from strix-halo/comfy specs.",
+      "address": "192.168.1.24"
     },
     {
       "id": "gpu-lab",
@@ -122,7 +138,8 @@
           ]
         }
       ],
-      "note": "CPU, RAM and processes cover the Linux lab, not Windows desktop apps. Never start or stop the owner's lab to collect status."
+      "note": "CPU, RAM and processes cover the Linux lab, not Windows desktop apps. Never start or stop the owner's lab to collect status.",
+      "address": "192.168.1.20"
     },
     {
       "id": "den-win11",
@@ -135,7 +152,8 @@
       "probe_script": "C:/Users/agent/.local/share/asset-resources/probe.ps1",
       "timeout": 35,
       "access": "ssh den-win11; desktop helper for GUI or P:",
-      "note": "Plain SSH sees local paths; P: is only mapped in the console session."
+      "note": "Plain SSH sees local paths; P: is only mapped in the console session.",
+      "address": "192.168.1.12"
     },
     {
       "id": "den-nas",
@@ -151,7 +169,8 @@
       ],
       "docker_sockets": [],
       "access": "ssh den-nas; /mnt/den-nas-dev on Linux",
-      "note": "Shared stash for inactive material. Keep original path and restore instructions."
+      "note": "Shared stash for inactive material. Keep original path and restore instructions.",
+      "address": "192.168.1.9"
     }
   ],
   "workbench_roots": [

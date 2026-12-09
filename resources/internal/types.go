@@ -107,6 +107,7 @@ type Host struct {
 	Name     string
 	Role     string
 	Access   string
+	Address  string
 	Note     string
 	Position int
 	// Telemetry is the newest accepted probe snapshot, kept as sent.
@@ -122,16 +123,23 @@ type Host struct {
 }
 
 type App struct {
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	URL       string    `json:"url"`
-	Resources []string  `json:"resources"`
-	Online    bool      `json:"online"`
-	Running   *int      `json:"running"`
-	Queued    *int      `json:"queued"`
-	Jobs      []AppJob  `json:"jobs"`
-	Error     *string   `json:"error"`
-	CheckedAt time.Time `json:"checked_at"`
+	Name      string          `json:"name"`
+	Kind      string          `json:"kind"`
+	URL       string          `json:"url"`
+	Resources []string        `json:"resources"`
+	Online    bool            `json:"online"`
+	Running   *int            `json:"running"`
+	Queued    *int            `json:"queued"`
+	Jobs      []AppJob        `json:"jobs"`
+	Lemonade  *LemonadeStatus `json:"lemonade,omitempty"`
+	Error     *string         `json:"error"`
+	CheckedAt time.Time       `json:"checked_at"`
+}
+
+// LemonadeStatus is a read-only snapshot from the server health endpoint.
+type LemonadeStatus struct {
+	Models  []string `json:"models"`
+	Version string   `json:"version,omitempty"`
 }
 
 type AppJob struct {

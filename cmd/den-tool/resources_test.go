@@ -313,3 +313,34 @@ func TestLoadResourcesCollectConfigChecksTransports(t *testing.T) {
 		t.Fatalf("config = %+v, %v", config, err)
 	}
 }
+
+func TestLemonadeHealthDistinguishesEmptyLoadedAndUnknown(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+		bad  bool
+	}{
+		{"empty", `{"status":"ok","model_loaded":null,"all_models_loaded":[]}`, "", false},
+		{"multiple", `{"status":"ok","all_models_loaded":[{"model_name":"a"},{"model_name":"b"}]}`, "a,b", false},
+		{"legacy", `{"status":"ok","model_loaded":"old"}`, "old", false},
+		{"missing", `{"status":"ok"}`, "", true},
+		{"nameless", `{"status":"ok","all_models_loaded":[{}]}`, "", true},
+		{"other server", `{"status":"healthy"}`, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := map[string]any{}
+			err := lemonadeHealth([]byte(tc.body), row)
+			if (err != nil) != tc.bad {
+				t.Fatalf("error = %v", err)
+			}
+			if !tc.bad {
+				status := row["lemonade"].(map[string]any)
+				if got := strings.Join(status["models"].([]string), ","); got != tc.want || row["online"] != true {
+					t.Fatalf("status = %+v", row)
+				}
+			}
+		})
+	}
+}

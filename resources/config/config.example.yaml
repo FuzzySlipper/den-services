@@ -2,7 +2,7 @@
 # resource directory and the advisory work ledger.
 # Copy to /data/services/resources/config/config.yaml for deployment.
 #
-# The service keeps its own SQLite store on local disk and never polls hosts;
+# The service keeps its own SQLite store on local disk and does not poll hosts;
 # den-tool resources collect on den-agents pushes telemetry.
 
 bind_addr: "127.0.0.1:8103"
@@ -13,3 +13,6 @@ http:
 
 # Telemetry and app probes older than this show as stale (unknown).
 stale_after: "90s"
+
+# Timeout for an explicitly requested model unload.
+lemonade_timeout: "10s"

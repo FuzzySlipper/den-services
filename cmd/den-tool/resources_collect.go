@@ -45,11 +45,12 @@ type resourcesCollectConfig struct {
 }
 
 type resourcesCollectHost struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Role   string `json:"role"`
-	Access string `json:"access"`
-	Note   string `json:"note"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	Access  string `json:"access"`
+	Address string `json:"address"`
+	Note    string `json:"note"`
 	// Transport is local, ssh, windows or push (an external reporter owns
 	// the machine snapshot; apps are still probed).
 	Transport     string                `json:"transport"`
@@ -63,7 +64,7 @@ type resourcesCollectHost struct {
 
 type resourcesCollectApp struct {
 	Name       string   `json:"name"`
-	Kind       string   `json:"kind"` // comfy (native queue) or health
+	Kind       string   `json:"kind"` // comfy (native queue), lemonade, or health
 	URL        string   `json:"url"`
 	HealthPath string   `json:"health_path"`
 	Resources  []string `json:"resources"`
@@ -170,7 +171,7 @@ func (c *resourcesCollector) round(ctx context.Context) {
 	c.send(ctx, http.MethodPut, resourcesPath("settings"), map[string]any{"poll_seconds": c.config.PollSeconds})
 	for position, host := range c.config.Hosts {
 		c.send(ctx, http.MethodPut, resourcesPath("hosts", host.ID), map[string]any{
-			"name": firstNonEmptyString(host.Name, host.ID), "role": host.Role, "access": host.Access,
+			"name": firstNonEmptyString(host.Name, host.ID), "role": host.Role, "access": host.Access, "address": host.Address,
 			"note": host.Note, "position": position,
 		})
 	}
@@ -337,6 +338,14 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 			if err != nil {
 				row["error"] = tail(err.Error(), 200)
 			}
+		} else if app.Kind == "lemonade" {
+			body, err := c.httpGet(ctx, base+"/api/v1/health")
+			if err == nil {
+				err = lemonadeHealth(body, row)
+			}
+			if err != nil {
+				row["error"] = tail(err.Error(), 200)
+			}
 		} else {
 			if _, err := c.httpGet(ctx, base+firstNonEmptyString(app.HealthPath, "/health")); err != nil {
 				row["error"] = tail(err.Error(), 200)
@@ -347,6 +356,47 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 		rows = append(rows, row)
 	}
 	c.send(ctx, http.MethodPost, resourcesPath("hosts", host.ID, "apps"), map[string]any{"apps": rows})
+}
+
+// lemonadeHealth distinguishes no models from an unrecognizable response.
+func lemonadeHealth(body []byte, row map[string]any) error {
+	var health struct {
+		Status          string          `json:"status"`
+		Version         string          `json:"version"`
+		ModelLoaded     json.RawMessage `json:"model_loaded"`
+		AllModelsLoaded json.RawMessage `json:"all_models_loaded"`
+	}
+	if err := json.Unmarshal(body, &health); err != nil || health.Status != "ok" {
+		return errors.New("unrecognized Lemonade health response")
+	}
+	models := []string{}
+	if len(health.AllModelsLoaded) > 0 && string(health.AllModelsLoaded) != "null" {
+		var loaded []struct {
+			ModelName string `json:"model_name"`
+		}
+		if err := json.Unmarshal(health.AllModelsLoaded, &loaded); err != nil {
+			return errors.New("invalid Lemonade model list")
+		}
+		for _, item := range loaded {
+			if item.ModelName == "" {
+				return errors.New("Lemonade model has no name")
+			}
+			models = append(models, item.ModelName)
+		}
+	} else if len(health.ModelLoaded) > 0 {
+		var name *string
+		if err := json.Unmarshal(health.ModelLoaded, &name); err != nil {
+			return errors.New("invalid Lemonade loaded model")
+		}
+		if name != nil && *name != "" {
+			models = append(models, *name)
+		}
+	} else {
+		return errors.New("Lemonade did not report loaded models")
+	}
+	row["online"] = true
+	row["lemonade"] = map[string]any{"models": models, "version": health.Version}
+	return nil
 }
 
 // comfyQueue reads ComfyUI's /queue: each entry is [number, prompt_id,

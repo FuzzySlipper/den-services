@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"time"
 
@@ -56,7 +57,7 @@ func main() {
 		fmt.Println(string(encoded))
 		return
 	}
-	service := resources.NewService(store, time.Now, cfg.StaleAfter)
+	service := resources.NewService(store, time.Now, cfg.StaleAfter, &http.Client{Timeout: cfg.LemonadeTimeout})
 	server, err := resources.NewHTTPServer(cfg, info, service)
 	if err != nil {
 		slog.Error("building server", "error", err)
