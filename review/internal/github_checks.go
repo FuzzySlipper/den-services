@@ -72,7 +72,17 @@ func (c *GitHubClient) CheckChange(ctx context.Context, query GitHubChangeQuery)
 	if err != nil {
 		return GitHubCheckResult{}, err
 	}
-	candidates := laterCandidateCommits(query.CommitSHA, laterCommits, branchRuns, actionsReadable, query.LaterCommitLimit)
+	ownWorkflowRuns := branchRuns
+	if actionsReadable && len(laterCommits) > query.LaterCommitLimit && len(branchRuns) > 0 && len(branchRuns)%workflowRunPageSize == 0 {
+		runs, readable, err := c.commitWorkflowRuns(ctx, query.Repository, query.CommitSHA)
+		if err != nil {
+			return GitHubCheckResult{}, err
+		}
+		if readable {
+			ownWorkflowRuns = runs
+		}
+	}
+	candidates := laterCandidateCommits(query.CommitSHA, laterCommits, ownWorkflowRuns, branchRuns, actionsReadable, query.LaterCommitLimit)
 	later := make([]commitCheckRuns, 0, len(candidates))
 	for _, sha := range candidates {
 		runs, err := c.commitCheckRuns(ctx, query.Repository, sha)
@@ -145,6 +155,22 @@ func (c *GitHubClient) branchWorkflowRuns(ctx context.Context, repository string
 	return all, true, nil
 }
 
+// commitWorkflowRuns reads Actions workflow runs for commitSHA directly so the
+// gated commit's runs are complete even when branchWorkflowRuns stopped at a
+// full page boundary that split them.
+func (c *GitHubClient) commitWorkflowRuns(ctx context.Context, repository string, commitSHA string) ([]githubWorkflowRunResponse, bool, error) {
+	query := url.Values{"head_sha": []string{commitSHA}, "per_page": []string{strconv.Itoa(workflowRunPageSize)}}
+	var runs githubWorkflowRunsResponse
+	if err := c.getJSON(ctx, "/repos/"+repository+"/actions/runs?"+query.Encode(), &runs); err != nil {
+		var githubErr *GitHubHTTPError
+		if errors.As(err, &githubErr) && ignorableCompareError(githubErr) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return runs.WorkflowRuns, true, nil
+}
+
 // workflowRunsActive reports whether a workflow run for the gated commit or
 // any later containing commit has not completed.
 func workflowRunsActive(runs []githubWorkflowRunResponse, commitSHA string, later []string) bool {
@@ -167,14 +193,14 @@ func workflowRunsActive(runs []githubWorkflowRunResponse, commitSHA string, late
 // on the gated commit, falling back to any passing or running workflow run when
 // no later commit matches, plus the ref head. Otherwise it falls back to the
 // nearest commits plus the head.
-func laterCandidateCommits(commitSHA string, later []string, runs []githubWorkflowRunResponse, actionsReadable bool, limit int) []string {
+func laterCandidateCommits(commitSHA string, later []string, ownRuns []githubWorkflowRunResponse, runs []githubWorkflowRunResponse, actionsReadable bool, limit int) []string {
 	if limit <= 0 || len(later) == 0 {
 		return nil
 	}
 	if !actionsReadable {
 		return nearestAndHeadCommits(later, limit)
 	}
-	ownSucceeded := succeededWorkflowPaths(commitSHA, runs)
+	ownSucceeded := succeededWorkflowPaths(commitSHA, ownRuns)
 	useful := usefulLaterCommits(runs, ownSucceeded)
 	if len(ownSucceeded) > 0 && !containsAnyCommit(later, useful) {
 		useful = usefulLaterCommits(runs, nil)

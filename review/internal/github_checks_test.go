@@ -646,7 +646,7 @@ func TestLaterCandidateCommitsWorkflowFilteringAndFallback(t *testing.T) {
 			{ID: 4, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
 			{ID: 5, HeadSHA: "c3", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
 		}
-		got := laterCandidateCommits(own, later, runs, true, 3)
+		got := laterCandidateCommits(own, later, runs, runs, true, 3)
 		if strings.Join(got, ",") != "c1,c2,c6" {
 			t.Fatalf("got %v, want [c1 c2 c6]", got)
 		}
@@ -658,7 +658,7 @@ func TestLaterCandidateCommitsWorkflowFilteringAndFallback(t *testing.T) {
 			{ID: 2, HeadSHA: own, Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "failure"},
 			{ID: 3, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
 		}
-		got := laterCandidateCommits(own, later, runs, true, 3)
+		got := laterCandidateCommits(own, later, runs, runs, true, 3)
 		if strings.Join(got, ",") != "c2,c6" {
 			t.Fatalf("got %v, want [c2 c6]", got)
 		}
@@ -671,9 +671,86 @@ func TestLaterCandidateCommitsWorkflowFilteringAndFallback(t *testing.T) {
 			{ID: 3, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
 			{ID: 4, HeadSHA: "c5", Path: ".github/workflows/pair.yml", Status: "in_progress"},
 		}
-		got := laterCandidateCommits(own, later, runs, true, 3)
+		got := laterCandidateCommits(own, later, runs, runs, true, 3)
 		if strings.Join(got, ",") != "c5,c6" {
 			t.Fatalf("got %v, want [c5 c6]", got)
 		}
 	})
+}
+
+func TestGitHubClientCheckChangeFetchesOwnWorkflowRunsAcrossPageBoundary(t *testing.T) {
+	later := make([]string, 0, 7)
+	for i := 0; i < 7; i++ {
+		later = append(later, strings.Repeat(string(rune('1'+i)), 40))
+	}
+	passing := later[5]
+	head := later[6]
+	var read []string
+	var ownRunsFetched bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/owner/repo/commits/"+changeTestOwnSHA+"/check-runs":
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":1,"name":"verify","status":"completed","conclusion":"success"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/repo/compare/"):
+			commits := make([]string, 0, len(later))
+			for _, sha := range later {
+				commits = append(commits, `{"sha":"`+sha+`"}`)
+			}
+			_, _ = w.Write([]byte(`{"status":"ahead","commits":[` + strings.Join(commits, ",") + `]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("branch") == "main":
+			if page := r.URL.Query().Get("page"); page != "1" {
+				t.Errorf("unexpected branch workflow runs page %s", page)
+			}
+			// Full page ending with the gated commit's cancelled pair.yml run,
+			// while the gated commit's verify.yml success lies on the next page.
+			runs := []string{
+				`{"id":300,"head_sha":"` + head + `","path":".github/workflows/pair.yml","status":"completed","conclusion":"cancelled"}`,
+				`{"id":299,"head_sha":"` + passing + `","path":".github/workflows/pair.yml","status":"completed","conclusion":"success"}`,
+				`{"id":298,"head_sha":"` + later[0] + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+				`{"id":297,"head_sha":"` + later[1] + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+				`{"id":296,"head_sha":"` + later[2] + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+				`{"id":295,"head_sha":"` + later[3] + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+			}
+			for len(runs) < workflowRunPageSize-1 {
+				runs = append(runs, `{"id":`+strconv.Itoa(100+len(runs))+`,"head_sha":"`+strings.Repeat("e", 40)+`","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`)
+			}
+			runs = append(runs, `{"id":11,"head_sha":"`+changeTestOwnSHA+`","path":".github/workflows/pair.yml","status":"completed","conclusion":"cancelled"}`)
+			_, _ = w.Write([]byte(`{"workflow_runs":[` + strings.Join(runs, ",") + `]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("head_sha") == changeTestOwnSHA:
+			ownRunsFetched = true
+			_, _ = w.Write([]byte(`{"workflow_runs":[
+				{"id":11,"head_sha":"` + changeTestOwnSHA + `","path":".github/workflows/pair.yml","status":"completed","conclusion":"cancelled"},
+				{"id":10,"head_sha":"` + changeTestOwnSHA + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}
+			]}`))
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/owner/repo/commits/"), "/check-runs")
+			read = append(read, sha)
+			if sha == passing {
+				_, _ = w.Write([]byte(`{"check_runs":[{"id":50,"name":"pair","status":"completed","conclusion":"success"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":40,"name":"pair","status":"completed","conclusion":"cancelled"}]}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	result, err := NewGitHubClient(server.URL, "", time.Second).CheckChange(context.Background(), GitHubChangeQuery{
+		Repository: "owner/repo", CommitSHA: changeTestOwnSHA, Ref: "main",
+		RequiredChecks: []string{"verify", "pair"}, LaterCommitLimit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownRunsFetched {
+		t.Fatal("expected gated commit workflow runs to be fetched across full page boundary")
+	}
+	if result.Status != GitHubCheckGateStatusPassed {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(read) != 1 || read[0] != passing {
+		t.Fatalf("expected only %s to be read, got %v", passing, read)
+	}
 }
