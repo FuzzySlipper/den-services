@@ -72,7 +72,7 @@ func (c *GitHubClient) CheckChange(ctx context.Context, query GitHubChangeQuery)
 	if err != nil {
 		return GitHubCheckResult{}, err
 	}
-	candidates := laterCandidateCommits(laterCommits, branchRuns, actionsReadable, query.LaterCommitLimit)
+	candidates := laterCandidateCommits(query.CommitSHA, laterCommits, branchRuns, actionsReadable, query.LaterCommitLimit)
 	later := make([]commitCheckRuns, 0, len(candidates))
 	for _, sha := range candidates {
 		runs, err := c.commitCheckRuns(ctx, query.Repository, sha)
@@ -163,21 +163,21 @@ func workflowRunsActive(runs []githubWorkflowRunResponse, commitSHA string, late
 
 // laterCandidateCommits chooses which later containing commits to read check
 // runs for, nearest first, at most limit. With Actions readable it picks the
-// commits that have a workflow run that passed or is still running, so a
-// passing run is found however far along the ref it is, plus the ref head.
-// Otherwise it falls back to the nearest commits plus the head.
-func laterCandidateCommits(later []string, runs []githubWorkflowRunResponse, actionsReadable bool, limit int) []string {
+// commits that have a passing or running run of a workflow that did not succeed
+// on the gated commit, falling back to any passing or running workflow run when
+// no later commit matches, plus the ref head. Otherwise it falls back to the
+// nearest commits plus the head.
+func laterCandidateCommits(commitSHA string, later []string, runs []githubWorkflowRunResponse, actionsReadable bool, limit int) []string {
 	if limit <= 0 || len(later) == 0 {
 		return nil
 	}
 	if !actionsReadable {
 		return nearestAndHeadCommits(later, limit)
 	}
-	useful := make(map[string]struct{}, len(runs))
-	for _, run := range runs {
-		if run.Status != "completed" || successfulGitHubConclusion(run.Conclusion) {
-			useful[strings.ToLower(run.HeadSHA)] = struct{}{}
-		}
+	ownSucceeded := succeededWorkflowPaths(commitSHA, runs)
+	useful := usefulLaterCommits(runs, ownSucceeded)
+	if len(ownSucceeded) > 0 && !containsAnyCommit(later, useful) {
+		useful = usefulLaterCommits(runs, nil)
 	}
 	head := later[len(later)-1]
 	candidates := make([]string, 0, limit)
@@ -190,6 +190,54 @@ func laterCandidateCommits(later []string, runs []githubWorkflowRunResponse, act
 		}
 	}
 	return append(candidates, head)
+}
+
+// succeededWorkflowPaths returns the workflow paths whose latest run on
+// commitSHA completed with a successful conclusion. Runs without a path are
+// ignored because they cannot be matched to later runs by workflow.
+func succeededWorkflowPaths(commitSHA string, runs []githubWorkflowRunResponse) map[string]struct{} {
+	commitSHA = strings.ToLower(commitSHA)
+	latest := make(map[string]githubWorkflowRunResponse)
+	for _, run := range runs {
+		if run.Path == "" || strings.ToLower(run.HeadSHA) != commitSHA {
+			continue
+		}
+		existing, ok := latest[run.Path]
+		if !ok || run.ID > existing.ID {
+			latest[run.Path] = run
+		}
+	}
+	succeeded := make(map[string]struct{}, len(latest))
+	for path, run := range latest {
+		if run.Status == "completed" && successfulGitHubConclusion(run.Conclusion) {
+			succeeded[path] = struct{}{}
+		}
+	}
+	return succeeded
+}
+
+func usefulLaterCommits(runs []githubWorkflowRunResponse, skipWorkflowPaths map[string]struct{}) map[string]struct{} {
+	useful := make(map[string]struct{}, len(runs))
+	for _, run := range runs {
+		if run.Path != "" {
+			if _, skip := skipWorkflowPaths[run.Path]; skip {
+				continue
+			}
+		}
+		if run.Status != "completed" || successfulGitHubConclusion(run.Conclusion) {
+			useful[strings.ToLower(run.HeadSHA)] = struct{}{}
+		}
+	}
+	return useful
+}
+
+func containsAnyCommit(commits []string, set map[string]struct{}) bool {
+	for _, sha := range commits {
+		if _, ok := set[sha]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // commitCheckRuns lists check runs for one exact commit, falling back to

@@ -563,3 +563,117 @@ func TestGitHubClientCheckChangePagesWorkflowRunsUntilGatedCommit(t *testing.T) 
 		t.Fatalf("pages read = %v", pages)
 	}
 }
+
+func TestGitHubClientCheckChangeSkipsAlreadySucceededWorkflowWhenPickingLaterCommits(t *testing.T) {
+	later := make([]string, 0, 7)
+	for i := 0; i < 7; i++ {
+		later = append(later, strings.Repeat(string(rune('1'+i)), 40))
+	}
+	passing := later[5]
+	var read []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/owner/repo/commits/"+changeTestOwnSHA+"/check-runs":
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":1,"name":"verify","status":"completed","conclusion":"success"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/repo/compare/"):
+			commits := make([]string, 0, len(later))
+			for _, sha := range later {
+				commits = append(commits, `{"sha":"`+sha+`"}`)
+			}
+			_, _ = w.Write([]byte(`{"status":"ahead","commits":[` + strings.Join(commits, ",") + `]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs":
+			var runs []string
+			id := 100
+			for _, sha := range later {
+				pairConclusion := "cancelled"
+				if sha == passing {
+					pairConclusion = "success"
+				}
+				runs = append(runs,
+					`{"id":`+strconv.Itoa(id)+`,"head_sha":"`+sha+`","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+					`{"id":`+strconv.Itoa(id+1)+`,"head_sha":"`+sha+`","path":".github/workflows/pair.yml","status":"completed","conclusion":"`+pairConclusion+`"}`,
+				)
+				id += 2
+			}
+			runs = append(runs,
+				`{"id":10,"head_sha":"`+changeTestOwnSHA+`","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+				`{"id":11,"head_sha":"`+changeTestOwnSHA+`","path":".github/workflows/pair.yml","status":"completed","conclusion":"cancelled"}`,
+			)
+			_, _ = w.Write([]byte(`{"workflow_runs":[` + strings.Join(runs, ",") + `]}`))
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/owner/repo/commits/"), "/check-runs")
+			read = append(read, sha)
+			if sha == passing {
+				_, _ = w.Write([]byte(`{"check_runs":[{"id":50,"name":"pair","status":"completed","conclusion":"success"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":40,"name":"pair","status":"completed","conclusion":"cancelled"}]}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	result, err := NewGitHubClient(server.URL, "", time.Second).CheckChange(context.Background(), GitHubChangeQuery{
+		Repository: "owner/repo", CommitSHA: changeTestOwnSHA, Ref: "main",
+		RequiredChecks: []string{"verify", "pair"}, LaterCommitLimit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != GitHubCheckGateStatusPassed {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(read) != 1 || read[0] != passing {
+		t.Fatalf("expected only %s to be read, got %v", passing, read)
+	}
+}
+
+func TestLaterCandidateCommitsWorkflowFilteringAndFallback(t *testing.T) {
+	const (
+		own     = "0000000000000000000000000000000000000000"
+		earlier = "9999999999999999999999999999999999999999"
+	)
+	later := []string{"c1", "c2", "c3", "c4", "c5", "c6"}
+
+	t.Run("falls back to any passing workflow when no later commit ran another workflow", func(t *testing.T) {
+		runs := []githubWorkflowRunResponse{
+			{ID: 1, HeadSHA: own, Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			// An earlier commit's pair.yml pass must not suppress the fallback for later commits.
+			{ID: 2, HeadSHA: earlier, Path: ".github/workflows/pair.yml", Status: "completed", Conclusion: "success"},
+			{ID: 3, HeadSHA: "c1", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 4, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 5, HeadSHA: "c3", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+		}
+		got := laterCandidateCommits(own, later, runs, true, 3)
+		if strings.Join(got, ",") != "c1,c2,c6" {
+			t.Fatalf("got %v, want [c1 c2 c6]", got)
+		}
+	})
+
+	t.Run("keeps workflow eligible when its latest run on gated commit failed", func(t *testing.T) {
+		runs := []githubWorkflowRunResponse{
+			{ID: 1, HeadSHA: own, Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 2, HeadSHA: own, Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "failure"},
+			{ID: 3, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+		}
+		got := laterCandidateCommits(own, later, runs, true, 3)
+		if strings.Join(got, ",") != "c2,c6" {
+			t.Fatalf("got %v, want [c2 c6]", got)
+		}
+	})
+
+	t.Run("picks in-progress run of non-succeeded workflow over already-succeeded workflow", func(t *testing.T) {
+		runs := []githubWorkflowRunResponse{
+			{ID: 1, HeadSHA: own, Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 2, HeadSHA: "c1", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 3, HeadSHA: "c2", Path: ".github/workflows/verify.yml", Status: "completed", Conclusion: "success"},
+			{ID: 4, HeadSHA: "c5", Path: ".github/workflows/pair.yml", Status: "in_progress"},
+		}
+		got := laterCandidateCommits(own, later, runs, true, 3)
+		if strings.Join(got, ",") != "c5,c6" {
+			t.Fatalf("got %v, want [c5 c6]", got)
+		}
+	})
+}
