@@ -73,7 +73,7 @@ func (c *GitHubClient) CheckChange(ctx context.Context, query GitHubChangeQuery)
 		return GitHubCheckResult{}, err
 	}
 	ownWorkflowRuns := branchRuns
-	if actionsReadable && len(laterCommits) > query.LaterCommitLimit && len(branchRuns) > 0 && len(branchRuns)%workflowRunPageSize == 0 {
+	if actionsReadable && len(laterCommits) > 1 && len(branchRuns) > 0 && len(branchRuns)%workflowRunPageSize == 0 {
 		runs, readable, err := c.commitWorkflowRuns(ctx, query.Repository, query.CommitSHA)
 		if err != nil {
 			return GitHubCheckResult{}, err

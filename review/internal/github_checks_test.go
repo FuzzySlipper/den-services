@@ -518,7 +518,7 @@ func TestGitHubClientCheckChangePagesWorkflowRunsUntilGatedCommit(t *testing.T) 
 			_, _ = w.Write([]byte(`{"check_runs":[]}`))
 		case strings.HasPrefix(r.URL.Path, "/repos/owner/repo/compare/"):
 			_, _ = w.Write([]byte(`{"status":"ahead","commits":[{"sha":"` + passing + `"},{"sha":"` + changeTestHeadSHA + `"}]}`))
-		case r.URL.Path == "/repos/owner/repo/actions/runs":
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("branch") == "main":
 			page := r.URL.Query().Get("page")
 			pages = append(pages, page)
 			var runs []string
@@ -538,6 +538,8 @@ func TestGitHubClientCheckChangePagesWorkflowRunsUntilGatedCommit(t *testing.T) 
 				t.Errorf("read page %s after reaching the gated commit", page)
 			}
 			_, _ = w.Write([]byte(`{"workflow_runs":[` + strings.Join(runs, ",") + `]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("head_sha") == changeTestOwnSHA:
+			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
 		case r.URL.Path == "/repos/owner/repo/commits/"+passing+"/check-runs":
 			_, _ = w.Write([]byte(`{"check_runs":[{"id":5,"name":"pair","status":"completed","conclusion":"success"}]}`))
 		case r.URL.Path == "/repos/owner/repo/commits/"+changeTestHeadSHA+"/check-runs":
@@ -752,5 +754,70 @@ func TestGitHubClientCheckChangeFetchesOwnWorkflowRunsAcrossPageBoundary(t *test
 	}
 	if len(read) != 1 || read[0] != passing {
 		t.Fatalf("expected only %s to be read, got %v", passing, read)
+	}
+}
+
+func TestGitHubClientCheckChangeFetchesOwnWorkflowRunsWhenLaterCommitsFitLimit(t *testing.T) {
+	c1 := changeTestLaterSHA
+	c2 := changeTestHeadSHA
+	var read []string
+	var ownRunsFetched bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/owner/repo/commits/"+changeTestOwnSHA+"/check-runs":
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":1,"name":"verify","status":"completed","conclusion":"success"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/repos/owner/repo/compare/"):
+			_, _ = w.Write([]byte(`{"status":"ahead","commits":[{"sha":"` + c1 + `"},{"sha":"` + c2 + `"}]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("branch") == "main":
+			if page := r.URL.Query().Get("page"); page != "1" {
+				t.Errorf("unexpected branch workflow runs page %s", page)
+			}
+			// Full page ending with the gated commit's verify.yml success while
+			// its docs.yml success lies on page 2. Without fetching the gated
+			// commit's full runs, c2's docs.yml would suppress the fallback and
+			// skip c1's conditional verify.yml job.
+			runs := []string{
+				`{"id":300,"head_sha":"` + c2 + `","path":".github/workflows/docs.yml","status":"completed","conclusion":"success"}`,
+				`{"id":299,"head_sha":"` + c1 + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`,
+			}
+			for len(runs) < workflowRunPageSize-1 {
+				runs = append(runs, `{"id":`+strconv.Itoa(100+len(runs))+`,"head_sha":"`+strings.Repeat("e", 40)+`","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`)
+			}
+			runs = append(runs, `{"id":11,"head_sha":"`+changeTestOwnSHA+`","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"}`)
+			_, _ = w.Write([]byte(`{"workflow_runs":[` + strings.Join(runs, ",") + `]}`))
+		case r.URL.Path == "/repos/owner/repo/actions/runs" && r.URL.Query().Get("head_sha") == changeTestOwnSHA:
+			ownRunsFetched = true
+			_, _ = w.Write([]byte(`{"workflow_runs":[
+				{"id":11,"head_sha":"` + changeTestOwnSHA + `","path":".github/workflows/verify.yml","status":"completed","conclusion":"success"},
+				{"id":10,"head_sha":"` + changeTestOwnSHA + `","path":".github/workflows/docs.yml","status":"completed","conclusion":"success"}
+			]}`))
+		case r.URL.Path == "/repos/owner/repo/commits/"+c1+"/check-runs":
+			read = append(read, c1)
+			_, _ = w.Write([]byte(`{"check_runs":[{"id":50,"name":"conditional","status":"completed","conclusion":"success"}]}`))
+		case r.URL.Path == "/repos/owner/repo/commits/"+c2+"/check-runs":
+			read = append(read, c2)
+			_, _ = w.Write([]byte(`{"check_runs":[]}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	result, err := NewGitHubClient(server.URL, "", time.Second).CheckChange(context.Background(), GitHubChangeQuery{
+		Repository: "owner/repo", CommitSHA: changeTestOwnSHA, Ref: "main",
+		RequiredChecks: []string{"verify", "conditional"}, LaterCommitLimit: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownRunsFetched {
+		t.Fatal("expected gated commit workflow runs to be fetched across full page boundary")
+	}
+	if result.Status != GitHubCheckGateStatusPassed {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(read) != 1 || read[0] != c1 {
+		t.Fatalf("expected %s to be read and satisfy the gate, got %v", c1, read)
 	}
 }
