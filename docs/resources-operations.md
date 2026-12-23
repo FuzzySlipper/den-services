@@ -109,16 +109,16 @@ install -D -m 0640 deployment/build/den-agents.json ~/.config/den-build/config.j
 ```
 
 Use `--config FILE` or `DEN_BUILD_CONFIG_PATH` to select a different file.
-The config maps repositories and headless lanes to their scripts or CI
-commands, required toolchain probes, and minimum free disk space. Engine's
-`verify` and `verify-csharp` lanes select llvmpipe through `VK_DRIVER_FILES`
-so their Vulkan rendering can run alongside ComfyUI on the workers that have it.
-`shader-matrix` validates shaders without creating a device. The `pair` lane builds
-and exercises the SDK/runtime archive on Ubuntu 26.04 LTS and prints its
-worker-local output path. A lane's `os` is either an `/etc/os-release` `ID`
-(any release) or `ID-VERSION_ID`. The pair lane pins `ubuntu-26.04` so
-published pairs keep the LTS glibc baseline, and only den-k8 has both that release and the lane's tools. Run
-GPU, window and performance lanes on their usual hosts.
+The config maps repositories and headless lanes to their scripts or CI commands,
+required toolchain probes, and minimum free disk space. Engine's `verify` and
+`verify-csharp` lanes select llvmpipe through `VK_DRIVER_FILES` so their Vulkan
+rendering can run alongside ComfyUI on the workers that have it. `shader-matrix`
+validates shaders without creating a device. The `pair` lane builds and
+exercises the SDK/runtime archive on Ubuntu 26.04 LTS and prints its
+worker-local output path. A lane's `os` is either an `/etc/os-release` `ID` (any
+release) or `ID-VERSION_ID`. The pair lane pins `ubuntu-26.04` so published
+pairs keep the LTS glibc baseline, and only den-k8 has both that release and the
+lane's tools. Run GPU, window and performance lanes on their usual hosts.
 
 The router tries quiet workers first, then workers with queued work, then
 workers with running work. It uses CPU load to order workers in each group.
@@ -162,11 +162,12 @@ gpu-lab is the WSL lab on Patch's desktop, and Patch's models fill most of its
 disk. Its builds run as the user `den-build` in an Ubuntu 26.04 system of their
 own, because the Engine's renderer tests fail on the older Mesa of the lab's
 24.04. That system, the checkouts and the caches are all on a fixed 64 GiB
-volume at `/srv/den-build`, so builds cannot take more than that. When less than the host's `min_free_gib` is free as a lane starts, the worker deletes
-its checkouts with their caches, and that lane builds from cold. It has no login
-to den-agents: with `push_from`, den-tool pushes the commit to `source_root` on
-the worker before it checks it. Dagger lanes copy their inputs from den-agents,
-so their toolchain check refuses gpu-lab. server-access
+volume at `/srv/den-build`, so builds cannot take more than that. When less than
+the host's `min_free_gib` is free as a lane starts, the worker deletes its
+checkouts with their caches, and that lane builds from cold. It has no login to
+den-agents: with `push_from`, den-tool pushes the commit to `source_root` on the
+worker before it checks it. Dagger lanes copy their inputs from den-agents, so
+their toolchain check refuses gpu-lab. server-access
 `gpu-lab/build-worker/provision` sets the worker up.
 
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.
