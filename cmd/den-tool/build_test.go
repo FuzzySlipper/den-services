@@ -512,7 +512,7 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 			MinFreeGiB: 64,
 		},
 	}
-	config := buildConfig{ProbeTimeoutSeconds: 10, Hosts: []buildHost{{
+	config := buildConfig{ProbeTimeoutSeconds: 10, Toolchains: map[string]string{"missing": "false"}, Hosts: []buildHost{{
 		ID: "worker", Enabled: true, SSH: []string{"-F", "some config", "worker"}, Jobs: 2, MinFreeGiB: 20,
 		PushFrom: projects, SourceRoot: filepath.Join(base, "source"), BuildRoot: root,
 	}}}
@@ -527,6 +527,17 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 	client, err := NewResourcesClient(server.URL)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	refused := job
+	refused.settings.Toolchains = []string{"missing"}
+	var refusal bytes.Buffer
+	if code := runBuild(t.Context(), refused, config, "", false, client, io.Discard, &refusal); code == 0 ||
+		!strings.Contains(refusal.String(), "toolchain missing is unavailable") {
+		t.Fatalf("missing toolchain: exit %d, stderr %s", code, refusal.String())
+	}
+	if _, err := os.Stat(config.Hosts[0].SourceRoot); !os.IsNotExist(err) {
+		t.Fatalf("a refused lane pushed its repository to the worker: %v", err)
 	}
 
 	for _, run := range []struct{ free, output string }{

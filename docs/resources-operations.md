@@ -166,8 +166,8 @@ volume at `/srv/den-build`, so builds cannot take more than that. When less than
 the host's `min_free_gib` is free as a lane starts, the worker deletes its
 checkouts with their caches, and that lane builds from cold. It has no login to
 den-agents: with `push_from`, den-tool pushes the commit to `source_root` on the
-worker before it checks it. Dagger lanes copy their inputs from den-agents, so
-their toolchain check refuses gpu-lab. server-access
+worker once the worker's toolchain and lock checks pass. Dagger lanes copy their
+inputs from den-agents, so their toolchain check refuses gpu-lab. server-access
 `gpu-lab/build-worker/provision` sets the worker up.
 
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.

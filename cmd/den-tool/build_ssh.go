@@ -23,8 +23,12 @@ func (job buildJob) remoteArgv(host buildHost, mode string, extra []string) []st
 	if host.MinFreeGiB > 0 {
 		minFreeGiB, whenLow = host.MinFreeGiB, "clear"
 	}
+	source := job.sourceRepository(host)
+	if mode == "probe" && host.PushFrom != "" {
+		source = "" // The commit arrives after the probe, so it cannot look for it.
+	}
 	command = append(command, "bash", "-c", buildWorkerScript, "den-build", mode,
-		host.BuildRoot, job.repo, job.sourceRepository(host),
+		host.BuildRoot, job.repo, source,
 		job.ref, strconv.Itoa(host.Jobs), strconv.Itoa(minFreeGiB), whenLow, job.settings.OS)
 	return append(sshArgv(append([]string{"-T"}, host.SSH...)), shellCommand(append(command, extra...)))
 }

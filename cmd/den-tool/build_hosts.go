@@ -106,13 +106,14 @@ func selectBuildHost(ctx context.Context, client *ResourcesClient, config buildC
 func probeBuildHost(ctx context.Context, config buildConfig, job buildJob, host buildHost, checks []string) (bool, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(config.ProbeTimeoutSeconds)*time.Second)
 	defer cancel()
-	if host.PushFrom != "" {
-		if err := job.pushSource(probeCtx, host); err != nil {
-			return false, err
-		}
-	}
 	output, err := runProbeCommand(probeCtx, job.remoteArgv(host, "probe", checks), nil)
-	return strings.TrimSpace(string(output)) == buildLockBusy, err
+	busy := strings.TrimSpace(string(output)) == buildLockBusy
+	if err != nil || busy || host.PushFrom == "" {
+		return busy, err
+	}
+	// Only a worker that would take the lane gets the commit. A repository can
+	// be large, and the worker's volume small.
+	return false, job.pushSource(probeCtx, host)
 }
 
 func rankBuildHosts(hosts []buildHost, state buildResourcesState, onlyHost string) ([]buildCandidate, []buildHost, []string) {
