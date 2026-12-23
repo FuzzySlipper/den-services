@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -111,5 +112,143 @@ func TestStorePostgresAtomicSupersession(t *testing.T) {
 	finding.ReviewRoundID = old.ID
 	if _, err := store.CreateFinding(ctx, finding); err == nil {
 		t.Fatal("added finding to closed round")
+	}
+}
+
+func TestStorePostgresPacketStaysAccepted(t *testing.T) {
+	databaseURL := os.Getenv("DEN_REVIEW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("DEN_REVIEW_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, postgres.PoolConfig{DatabaseURL: databaseURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := NewStore(pool)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	round, err := store.CreateRound(ctx, &ReviewRound{ProjectID: "packet-store-test", TaskID: now.UnixNano(), RequestedBy: "coder", RequestedAt: now, CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation := reviewFindingsPacket(round, nil, nil, PostReviewFindingsRequest{ReviewRoundID: round.ID, Sender: "reviewer"})
+	reservation.IdempotencyKey = fmt.Sprintf("review-findings:%d", round.ID)
+	reservation.ValidationStatus = PacketStatusPendingMessageAppend
+	reservation.CreatedAt = now
+	reserved, err := store.StorePacket(ctx, reservation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageID := int64(7)
+	accepted := *reserved
+	accepted.MessageID = &messageID
+	accepted.ValidationStatus = PacketStatusAccepted
+	accepted.AcceptedAt = &now
+	if stored, err := store.StorePacket(ctx, &accepted); err != nil || !stored.delivered() {
+		t.Fatalf("accepting a reservation: packet=%+v err=%v", stored, err)
+	}
+
+	late := *reservation
+	late.MarkdownBody = "late body"
+	stored, err := store.StorePacket(ctx, &late)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ID != reserved.ID || !stored.delivered() || *stored.MessageID != messageID ||
+		stored.AcceptedAt == nil || !stored.AcceptedAt.Equal(now) || stored.MarkdownBody != reservation.MarkdownBody {
+		t.Fatalf("late reservation changed the accepted packet: %+v", stored)
+	}
+}
+
+// Only the real store shows this: its task lock makes the second of two
+// identical requests wait, and it must then find the first one's round.
+func TestStorePostgresConcurrentIdenticalRequestsShareOneRound(t *testing.T) {
+	databaseURL := os.Getenv("DEN_REVIEW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("DEN_REVIEW_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, postgres.PoolConfig{DatabaseURL: databaseURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := NewStore(pool)
+	for range 20 {
+		taskID := time.Now().UnixNano()
+		messages := &synchronizedMessages{fakeMessages: &fakeMessages{}}
+		tasks := newBarrierTasks(false)
+		tasks.task.ID = taskID
+		tasks.task.Status = TaskStatusInProgress
+		service := newTestService(store, messages, tasks)
+		request := CreateReviewRoundRequest{RequestedBy: "pi", Branch: "task/12241", BaseBranch: "main"}
+		close(tasks.release)
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := service.RequestReview(ctx, "den-services", taskID, request)
+				errs <- err
+			}()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("RequestReview() error = %v", err)
+			}
+		}
+		rounds, err := store.ListRounds(ctx, "den-services", taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rounds) != 1 || len(messages.appended) != 1 {
+			t.Fatalf("identical requests diverged: rounds=%d messages=%d", len(rounds), len(messages.appended))
+		}
+	}
+}
+
+func TestStorePostgresReuseOrCreateRound(t *testing.T) {
+	databaseURL := os.Getenv("DEN_REVIEW_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("DEN_REVIEW_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := postgres.Connect(ctx, postgres.PoolConfig{DatabaseURL: databaseURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := NewStore(pool)
+	for _, targetKind := range []string{ReviewTargetCodeDiff, ReviewTargetCampaignReconciliation} {
+		t.Run(targetKind, func(t *testing.T) {
+			now := time.Now().UTC()
+			request := ReviewRound{
+				ProjectID: "round-reuse-test", TaskID: now.UnixNano(), RequestedBy: "coder", TargetKind: targetKind,
+				Notes: "first", RequestedAt: now, CreatedAt: now, UpdatedAt: now,
+			}
+			if targetKind == ReviewTargetCampaignReconciliation {
+				request.CampaignChildren = []CampaignReviewChild{{ProjectID: "round-reuse-test", TaskID: 1}}
+				request.CampaignRepositories = []CampaignRepository{{Repository: "FuzzySlipper/den-services"}}
+			}
+			changed := request
+			changed.Notes = "changed"
+			wantRound := func(step string, request ReviewRound, want int) *ReviewRound {
+				t.Helper()
+				round, err := store.ReuseOrCreateRound(ctx, &request)
+				if err != nil {
+					t.Fatalf("%s: %v", step, err)
+				}
+				if round.RoundNumber != want {
+					t.Fatalf("%s: round %d, want %d", step, round.RoundNumber, want)
+				}
+				return round
+			}
+			wantRound("first request", request, 1)
+			wantRound("identical request", request, 1)
+			second := wantRound("changed request", changed, 2)
+			if _, err := store.SetVerdict(ctx, second.ID, VerdictChangesRequested, "reviewer", "", now); err != nil {
+				t.Fatal(err)
+			}
+			wantRound("identical request after a verdict", changed, 3)
+		})
 	}
 }

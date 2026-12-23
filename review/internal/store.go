@@ -45,6 +45,35 @@ func (s *Store) CreateRound(ctx context.Context, round *ReviewRound) (*ReviewRou
 	return created, nil
 }
 
+// ReuseOrCreateRound returns the task's latest round if it answers this
+// request, and creates a round otherwise. The task lock covers both steps, so
+// identical requests that overlap get the same round.
+func (s *Store) ReuseOrCreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("beginning review round request: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, lockReviewTaskSQL, round.ProjectID, round.TaskID); err != nil {
+		return nil, fmt.Errorf("locking review task for round request: %w", err)
+	}
+	current, err := scanRound(tx.QueryRow(ctx, currentRoundForUpdateSQL, round.ProjectID, round.TaskID))
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("loading current review round: %w", err)
+	}
+	if err == nil && answersRequest(current, round) {
+		return current, nil
+	}
+	created, err := createRoundTx(ctx, tx, round)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing requested review round: %w", err)
+	}
+	return created, nil
+}
+
 // CreateRoundSuperseding serializes with finding creation and finalization on
 // the task lock. Closing the old round and creating its replacement are atomic;
 // the service posts the replacement request (and reason) after commit.
@@ -296,13 +325,24 @@ func (s *Store) SetFindingStatus(ctx context.Context, id int64, update FindingSt
 }
 
 func (s *Store) StorePacket(ctx context.Context, packet *ReviewPacket) (*ReviewPacket, error) {
-	stored, err := scanPacket(s.pool.QueryRow(ctx, storePacketSQL, packet.ProjectID, packet.TaskID, packet.ReviewRoundID, packet.PacketKind,
-		packet.Sender, packet.MessageID, jsonOrNil(packet.FrontMatter), jsonOrNil(packet.TypedEnvelope), packet.MarkdownBody,
-		packet.SourceMarkdown, packet.ValidationStatus, jsonOrNil(packet.ValidationErrors), emptyToNil(packet.IdempotencyKey), packet.CreatedAt, packet.AcceptedAt))
+	stored, err := storePacket(ctx, s.pool, packet)
 	if err != nil {
 		return nil, fmt.Errorf("storing review packet: %w", err)
 	}
 	return stored, nil
+}
+
+// storePacket inserts a packet, or updates the one that has the same
+// idempotency key. A delivered packet is returned as it is, so a late
+// reservation cannot undo its delivery.
+func storePacket(ctx context.Context, db rowQuerier, packet *ReviewPacket) (*ReviewPacket, error) {
+	stored, err := scanPacket(db.QueryRow(ctx, storePacketSQL, packet.ProjectID, packet.TaskID, packet.ReviewRoundID, packet.PacketKind,
+		packet.Sender, packet.MessageID, jsonOrNil(packet.FrontMatter), jsonOrNil(packet.TypedEnvelope), packet.MarkdownBody,
+		packet.SourceMarkdown, packet.ValidationStatus, jsonOrNil(packet.ValidationErrors), emptyToNil(packet.IdempotencyKey), packet.CreatedAt, packet.AcceptedAt))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return scanPacket(db.QueryRow(ctx, getPacketByIdempotencySQL, packet.ProjectID, packet.IdempotencyKey))
+	}
+	return stored, err
 }
 
 func (s *Store) GetPacket(ctx context.Context, id int64) (*ReviewPacket, error) {
@@ -436,10 +476,8 @@ func (s *Store) BeginFinalization(
 
 	storedPacket, err := scanPacket(tx.QueryRow(ctx, getReviewFindingsPacketForRoundSQL, finalization.ReviewRoundID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		storedPacket, err = scanPacket(tx.QueryRow(ctx, storePacketSQL, packet.ProjectID, packet.TaskID, packet.ReviewRoundID,
-			packet.PacketKind, packet.Sender, packet.MessageID, jsonOrNil(packet.FrontMatter), jsonOrNil(packet.TypedEnvelope),
-			packet.MarkdownBody, packet.SourceMarkdown, PacketStatusPendingMessageAppend, jsonOrNil(packet.ValidationErrors),
-			emptyToNil(packet.IdempotencyKey), packet.CreatedAt, packet.AcceptedAt))
+		packet.ValidationStatus = PacketStatusPendingMessageAppend
+		storedPacket, err = storePacket(ctx, tx, packet)
 	}
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("reserving finalization packet: %w", err)
@@ -885,6 +923,10 @@ func scanGitHubCheckGates(rows pgx.Rows) ([]*GitHubCheckGate, error) {
 	return gates, rows.Err()
 }
 
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -1120,7 +1162,7 @@ join den_review.review_rounds r on r.id = f.review_round_id`
 
 const (
 	insertFindingEventSQL              = `insert into den_review.review_finding_events(project_id, task_id, review_round_id, review_finding_id, event_kind, actor, old_status, new_status, notes, response_notes, follow_up_task_id, run_id, subagent_role, created_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`
-	storePacketSQL                     = `insert into den_review.review_packets(project_id, task_id, review_round_id, packet_kind, sender, message_id, front_matter, typed_envelope, markdown_body, source_markdown, validation_status, validation_errors, idempotency_key, created_at, accepted_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) on conflict(project_id, idempotency_key) do update set message_id = excluded.message_id, front_matter = excluded.front_matter, typed_envelope = excluded.typed_envelope, markdown_body = excluded.markdown_body, source_markdown = excluded.source_markdown, validation_status = excluded.validation_status, validation_errors = excluded.validation_errors, accepted_at = excluded.accepted_at returning ` + packetColumns
+	storePacketSQL                     = `insert into den_review.review_packets(project_id, task_id, review_round_id, packet_kind, sender, message_id, front_matter, typed_envelope, markdown_body, source_markdown, validation_status, validation_errors, idempotency_key, created_at, accepted_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) on conflict(project_id, idempotency_key) do update set message_id = excluded.message_id, front_matter = excluded.front_matter, typed_envelope = excluded.typed_envelope, markdown_body = excluded.markdown_body, source_markdown = excluded.source_markdown, validation_status = excluded.validation_status, validation_errors = excluded.validation_errors, accepted_at = excluded.accepted_at where review_packets.validation_status <> 'accepted' or review_packets.message_id is null returning ` + packetColumns
 	getPacketSQL                       = `select ` + packetColumns + ` from den_review.review_packets where id = $1`
 	getPacketByIdempotencySQL          = `select ` + packetColumns + ` from den_review.review_packets where project_id = $1 and idempotency_key = $2`
 	getReviewFindingsPacketForRoundSQL = `select ` + packetColumns + ` from den_review.review_packets where review_round_id = $1 and packet_kind = 'review_findings' order by (message_id is not null) desc, accepted_at desc nulls last, id desc limit 1`

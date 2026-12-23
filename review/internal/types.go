@@ -239,6 +239,11 @@ type ReviewPacket struct {
 	ResultingTaskStatus string
 }
 
+// delivered reports whether the packet's message was posted and recorded.
+func (p *ReviewPacket) delivered() bool {
+	return p.ValidationStatus == PacketStatusAccepted && p.MessageID != nil
+}
+
 type TaskReviewTransition struct {
 	Task       TaskContext
 	Transition string

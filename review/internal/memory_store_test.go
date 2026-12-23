@@ -53,8 +53,9 @@ func (s *memoryStore) CreateRound(_ context.Context, round *ReviewRound) (*Revie
 	}
 	round.ID = s.nextRoundID
 	s.nextRoundID++
-	copied := cloneReviewRound(round)
-	s.rounds[copied.ID] = &copied
+	stored := cloneReviewRound(round)
+	s.rounds[stored.ID] = &stored
+	copied := cloneReviewRound(&stored)
 	return &copied, nil
 }
 
@@ -70,6 +71,17 @@ func (s *memoryStore) ListRounds(_ context.Context, projectID string, taskID int
 		return rounds[i].RoundNumber < rounds[j].RoundNumber
 	})
 	return rounds, nil
+}
+
+func (s *memoryStore) ReuseOrCreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error) {
+	rounds, err := s.ListRounds(ctx, round.ProjectID, round.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rounds) > 0 && answersRequest(rounds[len(rounds)-1], round) {
+		return rounds[len(rounds)-1], nil
+	}
+	return s.CreateRound(ctx, round)
 }
 
 func (s *memoryStore) CreateRoundSuperseding(ctx context.Context, round *ReviewRound, supersedes int64, reason string) (*ReviewRound, error) {
@@ -190,8 +202,9 @@ func (s *memoryStore) CreateFinding(_ context.Context, finding *ReviewFinding) (
 	s.nextFindingID++
 	finding.FindingNumber = nextNumber
 	finding.FindingKey = fmt.Sprintf("R%d-%d", finding.TaskID, nextNumber)
-	copied := *finding
-	s.findings[copied.ID] = &copied
+	stored := *finding
+	s.findings[stored.ID] = &stored
+	copied := stored
 	return &copied, nil
 }
 
@@ -267,6 +280,10 @@ func (s *memoryStore) SetFindingStatus(_ context.Context, id int64, update Findi
 func (s *memoryStore) StorePacket(_ context.Context, packet *ReviewPacket) (*ReviewPacket, error) {
 	for _, existing := range s.packets {
 		if packet.IdempotencyKey != "" && existing.ProjectID == packet.ProjectID && existing.IdempotencyKey == packet.IdempotencyKey {
+			if existing.delivered() {
+				copied := *existing
+				return &copied, nil
+			}
 			existing.MessageID = packet.MessageID
 			existing.FrontMatter = packet.FrontMatter
 			existing.TypedEnvelope = packet.TypedEnvelope
@@ -281,8 +298,9 @@ func (s *memoryStore) StorePacket(_ context.Context, packet *ReviewPacket) (*Rev
 	}
 	packet.ID = s.nextPacketID
 	s.nextPacketID++
-	copied := *packet
-	s.packets[copied.ID] = &copied
+	stored := *packet
+	s.packets[stored.ID] = &stored
+	copied := stored
 	return &copied, nil
 }
 
@@ -424,8 +442,9 @@ func (s *memoryStore) BeginFinalization(
 		}
 		finalization.State = FinalizationStatePacketPosted
 	}
-	copied := *finalization
-	s.finalizations[copied.ID] = &copied
+	stored := *finalization
+	s.finalizations[stored.ID] = &stored
+	copied := stored
 	return &copied, storedPacket, round, nil
 }
 
@@ -622,8 +641,9 @@ func (s *memoryStore) RegisterGitHubCheckGate(_ context.Context, gate *GitHubChe
 	s.nextGitHubCheckGateID++
 	gate.Attempt = 1
 	gate.EvidenceMessageStatus = GitHubCheckEvidenceStatusNotRequired
-	copied := *gate
-	s.githubCheckGates[copied.ID] = &copied
+	stored := *gate
+	s.githubCheckGates[stored.ID] = &stored
+	copied := stored
 	return &copied, superseded, nil
 }
 

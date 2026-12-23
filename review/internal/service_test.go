@@ -519,6 +519,45 @@ func TestRequestReviewConcurrentRetriesCreateOneWorkflowTransition(t *testing.T)
 	}
 }
 
+// An identical request can finish between another's packet lookup and its
+// reservation. The late one must not undo the delivery that already happened.
+func TestRequestReviewOvertakenByIdenticalRequestKeepsAcceptedPacket(t *testing.T) {
+	ctx := context.Background()
+	store := &overtakenRequestStore{memoryStore: newMemoryStore()}
+	messages := &fakeMessages{}
+	tasks := &fakeTasks{tasks: map[int64]TaskContext{
+		42: {ID: 42, ProjectID: "den-services", Status: TaskStatusInProgress},
+	}}
+	service := newTestService(store, messages, tasks)
+	request := CreateReviewRoundRequest{RequestedBy: "pi", Branch: "task/12241-overtaken", BaseBranch: "main"}
+
+	var winner *ReviewPacket
+	store.beforeReservation = func() {
+		var err error
+		winner, err = service.RequestReview(ctx, "den-services", 42, request)
+		if err != nil {
+			t.Fatalf("winning RequestReview() error = %v", err)
+		}
+		messages.failAppend = true
+	}
+	late, lateErr := service.RequestReview(ctx, "den-services", 42, request)
+
+	stored, err := store.GetPacket(ctx, winner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ValidationStatus != PacketStatusAccepted || stored.MessageID == nil || stored.AcceptedAt == nil {
+		t.Fatalf("late request undid the accepted packet: status=%s message_id=%v accepted_at=%v",
+			stored.ValidationStatus, stored.MessageID, stored.AcceptedAt)
+	}
+	if lateErr != nil {
+		t.Fatalf("late RequestReview() error = %v", lateErr)
+	}
+	if late.ID != winner.ID || late.MessageID == nil || *late.MessageID != *winner.MessageID {
+		t.Fatalf("late packet = %+v, want the winner's %+v", late, winner)
+	}
+}
+
 func TestRequestCampaignReviewSnapshotsThreeRepositoryCampaignAndFinalizesIdempotently(t *testing.T) {
 	ctx := context.Background()
 	store := newMemoryStore()
@@ -2460,6 +2499,22 @@ type synchronizedRequestStore struct {
 	mu sync.Mutex
 }
 
+// overtakenRequestStore runs beforeReservation once, just before the first
+// packet is stored.
+type overtakenRequestStore struct {
+	*memoryStore
+	beforeReservation func()
+}
+
+func (s *overtakenRequestStore) StorePacket(ctx context.Context, packet *ReviewPacket) (*ReviewPacket, error) {
+	if s.beforeReservation != nil {
+		overtake := s.beforeReservation
+		s.beforeReservation = nil
+		overtake()
+	}
+	return s.memoryStore.StorePacket(ctx, packet)
+}
+
 func (s *synchronizedFinalizationStore) CreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2491,10 +2546,10 @@ func (s *synchronizedFinalizationStore) SetVerdict(
 	return s.memoryStore.SetVerdict(ctx, roundID, verdict, decidedBy, notes, decidedAt)
 }
 
-func (s *synchronizedRequestStore) CreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error) {
+func (s *synchronizedRequestStore) ReuseOrCreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.memoryStore.CreateRound(ctx, round)
+	return s.memoryStore.ReuseOrCreateRound(ctx, round)
 }
 
 func (s *synchronizedRequestStore) ListRounds(ctx context.Context, projectID string, taskID int64) ([]*ReviewRound, error) {

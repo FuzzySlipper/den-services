@@ -56,6 +56,7 @@ type ReviewSourceValidator interface {
 type ReviewStore interface {
 	Ping(ctx context.Context) error
 	CreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error)
+	ReuseOrCreateRound(ctx context.Context, round *ReviewRound) (*ReviewRound, error)
 	CreateRoundSuperseding(ctx context.Context, round *ReviewRound, supersedes int64, reason string) (*ReviewRound, error)
 	ListRounds(ctx context.Context, projectID string, taskID int64) ([]*ReviewRound, error)
 	GetRound(ctx context.Context, id int64) (*ReviewRound, error)
@@ -362,7 +363,7 @@ func (s *Service) RequestReview(ctx context.Context, projectID string, taskID in
 	if req.SupersedesRound != nil {
 		round, err = s.store.CreateRoundSuperseding(ctx, requestedRound, *req.SupersedesRound, req.SupersedeReason)
 	} else {
-		round, err = s.reusableOrNewReviewRound(ctx, requestedRound)
+		round, err = s.store.ReuseOrCreateRound(ctx, requestedRound)
 	}
 	if err != nil {
 		return nil, err
@@ -396,40 +397,6 @@ func (s *Service) RequestReview(ctx context.Context, projectID string, taskID in
 	return packet, nil
 }
 
-func (s *Service) reusableOrNewReviewRound(ctx context.Context, requested *ReviewRound) (*ReviewRound, error) {
-	if existing, err := s.reusableReviewRound(ctx, requested); err != nil || existing != nil {
-		return existing, err
-	}
-	round, err := s.store.CreateRound(ctx, requested)
-	if err == nil {
-		return round, nil
-	}
-	// Another identical request may have committed between the read and create.
-	// Re-read before returning the create conflict so concurrent callers converge
-	// on the canonical undecided round.
-	if existing, reuseErr := s.reusableReviewRound(ctx, requested); reuseErr != nil || existing != nil {
-		return existing, reuseErr
-	}
-	return nil, err
-}
-
-func (s *Service) reusableReviewRound(ctx context.Context, requested *ReviewRound) (*ReviewRound, error) {
-	rounds, err := s.store.ListRounds(ctx, requested.ProjectID, requested.TaskID)
-	if err != nil {
-		return nil, err
-	}
-	var latest *ReviewRound
-	for _, candidate := range rounds {
-		if latest == nil || candidate.RoundNumber > latest.RoundNumber {
-			latest = candidate
-		}
-	}
-	if latest != nil && latest.Verdict == "" && sameReviewRequest(latest, requested) {
-		return latest, nil
-	}
-	return nil, nil
-}
-
 func (s *Service) RequestCampaignReview(ctx context.Context, projectID string, taskID int64, req CreateCampaignReviewRequest) (*ReviewPacket, error) {
 	parent, err := s.validateTask(ctx, projectID, taskID, TaskStatusInProgress, TaskStatusReview)
 	if err != nil {
@@ -442,24 +409,7 @@ func (s *Service) RequestCampaignReview(ctx context.Context, projectID string, t
 	if err != nil {
 		return nil, err
 	}
-	existingRounds, err := s.store.ListRounds(ctx, parent.ProjectID, parent.ID)
-	if err != nil {
-		return nil, err
-	}
-	var latest *ReviewRound
-	for _, candidate := range existingRounds {
-		if latest == nil || candidate.RoundNumber > latest.RoundNumber {
-			latest = candidate
-		}
-	}
-	if latest != nil && latest.Verdict == "" && sameCampaignRequest(latest, round) {
-		kind := PacketKindReviewRequest
-		if latest.RoundNumber > 1 {
-			kind = PacketKindRereviewRequest
-		}
-		return s.acceptPacket(ctx, packetForRound(latest, kind, req.ThreadID, req.RunID), req.ThreadID)
-	}
-	round, err = s.store.CreateRound(ctx, round)
+	round, err = s.store.ReuseOrCreateRound(ctx, round)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +532,18 @@ func (s *Service) campaignRoundFromRequest(ctx context.Context, parent TaskConte
 		TestsRun: trimSlice(req.TestsRun), Notes: strings.TrimSpace(req.Notes),
 		RequestedAt: now, CreatedAt: now, UpdatedAt: now,
 	}, nil
+}
+
+// answersRequest reports whether an existing round can serve the requested one:
+// it has no verdict yet and was opened by an identical request.
+func answersRequest(existing *ReviewRound, requested *ReviewRound) bool {
+	if existing.Verdict != "" {
+		return false
+	}
+	if requested.TargetKind == ReviewTargetCampaignReconciliation {
+		return sameCampaignRequest(existing, requested)
+	}
+	return sameReviewRequest(existing, requested)
 }
 
 func sameCampaignRequest(existing *ReviewRound, requested *ReviewRound) bool {
@@ -1082,7 +1044,7 @@ func (s *Service) PostReviewFindings(ctx context.Context, projectID string, task
 		return nil, err
 	}
 	if existing != nil {
-		if existing.ValidationStatus == PacketStatusAccepted && existing.MessageID != nil {
+		if existing.delivered() {
 			return existing, nil
 		}
 		return s.deliverReservedPacket(ctx, existing, req.ThreadID)
@@ -1613,7 +1575,7 @@ func (s *Service) acceptPacket(ctx context.Context, packet *ReviewPacket, thread
 			return nil, err
 		}
 		if existing != nil {
-			if existing.ValidationStatus == PacketStatusAccepted && existing.MessageID != nil {
+			if existing.delivered() {
 				return existing, nil
 			}
 			return s.deliverReservedPacket(ctx, existing, threadID)
@@ -1625,6 +1587,9 @@ func (s *Service) acceptPacket(ctx context.Context, packet *ReviewPacket, thread
 	reserved, err := s.store.StorePacket(ctx, packet)
 	if err != nil {
 		return nil, err
+	}
+	if reserved.delivered() {
+		return reserved, nil
 	}
 	return s.deliverReservedPacket(ctx, reserved, threadID)
 }
