@@ -385,12 +385,44 @@ func TestCheckChangeFindsAJobOnlySomeRunsHave(t *testing.T) {
 	}
 }
 
-func TestCheckChangeFindsACheckThatMovedToAnotherWorkflow(t *testing.T) {
+func TestCheckChangeFindsAJobOnlySomeRunsHaveWhileAnotherWorkflowRuns(t *testing.T) {
+	// A serialized workflow such as pair always has a run in progress somewhere.
 	fixture := &laterFixture{later: 9}
-	fixture.add(0, laterVerifyPath, "failure", map[string]string{"verify-rust": "failure"})
-	fixture.add(6, ".github/workflows/rust.yml", "success", map[string]string{"verify-rust": "success"})
-	result := fixture.check(t, "verify-rust")
-	if result.Status != GitHubCheckGateStatusPassed || satisfiedAt(t, result, "verify-rust") != 6 {
+	fixture.add(0, laterVerifyPath, "success", map[string]string{"verify-rust": "success"})
+	fixture.add(1, laterVerifyPath, "success", map[string]string{"verify-rust": "success"})
+	fixture.add(2, laterDocsPath, "success", map[string]string{"verify-docs": "success"})
+	fixture.add(3, laterVerifyPath, "success", map[string]string{"verify-rust": "success", "conditional": "success"})
+	fixture.add(8, laterPairPath, "", map[string]string{"pair-linux": ""})
+	result := fixture.check(t, "conditional", "verify-rust")
+	if result.Status != GitHubCheckGateStatusPassed || satisfiedAt(t, result, "conditional") != 3 {
 		t.Fatalf("read commits %v, result = %+v", fixture.read, result)
+	}
+}
+
+func TestCheckChangeFindsACheckThatMovedToAnotherWorkflow(t *testing.T) {
+	// verify.yml supplied verify-rust on the gated commit. Later rust.yml does,
+	// and verify.yml may go on running its other jobs.
+	tests := []struct {
+		name          string
+		oldWorkflow   bool
+		oldConclusion string
+	}{
+		{name: "old workflow is gone"},
+		{name: "old workflow still passes", oldWorkflow: true, oldConclusion: "success"},
+		{name: "old workflow is still running", oldWorkflow: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := &laterFixture{later: 9}
+			fixture.add(0, laterVerifyPath, "failure", map[string]string{"verify-rust": "failure"})
+			for position := 1; test.oldWorkflow && position <= 5; position++ {
+				fixture.add(position, laterVerifyPath, test.oldConclusion, map[string]string{"verify-docs": test.oldConclusion})
+			}
+			fixture.add(6, ".github/workflows/rust.yml", "success", map[string]string{"verify-rust": "success"})
+			result := fixture.check(t, "verify-rust")
+			if result.Status != GitHubCheckGateStatusPassed || satisfiedAt(t, result, "verify-rust") != 6 {
+				t.Fatalf("read commits %v, result = %+v", fixture.read, result)
+			}
+		})
 	}
 }

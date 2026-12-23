@@ -73,9 +73,12 @@ passes on most commits cannot hide one that passes rarely:
   For a known workflow it reads the nearest later commits where that workflow
   passed, then those where it is still running, plus the ref head, at most
   `github.later_commit_limit` for each of the two.
-- For a check no workflow is known to supply, it reads the nearest pass of each
-  workflow in turn. A workflow that turns out not to supply the check is then
-  left out, so it takes up no place.
+- When those lack the check and none shows it running, or no workflow is known
+  to supply it, Review reads the nearest pass of each other workflow in turn. A
+  workflow that turns out not to supply the check is then left out, so it takes
+  up no place.
+- Last, it reads the nearest later commits where any workflow passed, for a job
+  that only some runs of its workflow have.
 - Without Actions access it reads the nearest commits plus the head, at most
   `github.later_commit_limit` in all.
 

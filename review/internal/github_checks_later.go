@@ -115,45 +115,53 @@ func newLaterCommitSearch(query GitHubChangeQuery, later refCommits, ownRuns []g
 }
 
 // next returns the commit to read next for the named check, or false when
-// nothing more is worth reading. It uses the first of these that has a passing
-// or running run on a later commit: workflows known to supply the check,
-// workflows not explored yet, any workflow. The last covers a job that only
-// some runs of its workflow have.
+// nothing more is worth reading. It goes through these in turn, passing runs
+// before running ones because only a pass settles a check:
+//
+//  1. Workflows known to supply the check. They may have stopped doing so, so
+//     the search goes on unless the check itself is seen running.
+//  2. Workflows not explored yet.
+//  3. Passing runs of any workflow, for a job only some of its runs have.
+//  4. The ref head.
 func (s *laterCommitSearch) next(name string) (string, bool) {
-	if s.actionsReadable {
-		for _, runs := range [][]githubWorkflowRunResponse{
-			workflowRunsByPath(s.runs, s.suppliers[name], true),
-			workflowRunsByPath(s.runs, s.explored, false),
-			s.runs,
-		} {
-			if containsAnyCommit(s.later.shas, usefulLaterCommits(runs, nil)) {
-				return s.nextFromRuns(runs)
-			}
-		}
+	if !s.actionsReadable {
+		return s.firstUnread(laterCandidateCommits(s.commitSHA, s.later.shas, nil, nil, false, s.limit))
 	}
-	return s.firstUnread(laterCandidateCommits(s.commitSHA, s.later.shas, nil, nil, s.actionsReadable, s.limit))
+	passing, running := passingAndRunning(workflowRunsByPath(s.runs, s.suppliers[name], true))
+	if sha, ok := s.nextFromRuns(s.ownRuns, passing, running); ok {
+		return sha, true
+	}
+	if s.seenRunning(name) {
+		return "", false
+	}
+	passing, running = passingAndRunning(workflowRunsByPath(s.runs, s.explored, false))
+	if sha, ok := s.nextFromRuns(s.ownRuns, passing, running); ok {
+		return sha, true
+	}
+	passing, _ = passingAndRunning(s.runs)
+	if sha, ok := s.nextFromRuns(nil, passing); ok {
+		return sha, true
+	}
+	return s.firstUnread(s.later.shas[max(0, len(s.later.shas)-1):])
 }
 
-// nextFromRuns offers commits with a passing run before those with a running
-// one, since only a pass settles a check.
-func (s *laterCommitSearch) nextFromRuns(runs []githubWorkflowRunResponse) (string, bool) {
-	var passing, running []githubWorkflowRunResponse
-	for _, run := range runs {
-		if run.Status != "completed" {
-			running = append(running, run)
-		} else if successfulGitHubConclusion(run.Conclusion) {
-			passing = append(passing, run)
-		}
-	}
-	for _, group := range [][]githubWorkflowRunResponse{passing, running} {
+// nextFromRuns returns the first unread commit in the windows of the groups. A
+// group with no run on a later commit has no window.
+func (s *laterCommitSearch) nextFromRuns(ownRuns []githubWorkflowRunResponse, groups ...[]githubWorkflowRunResponse) (string, bool) {
+	for _, group := range groups {
 		if !containsAnyCommit(s.later.shas, usefulLaterCommits(group, nil)) {
 			continue
 		}
-		if sha, ok := s.firstUnread(laterCandidateCommits(s.commitSHA, s.later.shas, s.ownRuns, group, true, s.limit)); ok {
+		if sha, ok := s.firstUnread(laterCandidateCommits(s.commitSHA, s.later.shas, ownRuns, group, true, s.limit)); ok {
 			return sha, true
 		}
 	}
 	return "", false
+}
+
+func (s *laterCommitSearch) seenRunning(name string) bool {
+	running, _ := laterRunState(latestRunsPerCommit(s.commits()), name)
+	return running != nil
 }
 
 // keepLastReadForHead swaps sha for an unread ref head when one read is left,
@@ -257,4 +265,17 @@ func workflowRunsByPath(runs []githubWorkflowRunResponse, paths map[string]struc
 		}
 	}
 	return kept
+}
+
+// passingAndRunning splits runs into those that passed and those not finished,
+// leaving out the rest.
+func passingAndRunning(runs []githubWorkflowRunResponse) (passing []githubWorkflowRunResponse, running []githubWorkflowRunResponse) {
+	for _, run := range runs {
+		if run.Status != "completed" {
+			running = append(running, run)
+		} else if successfulGitHubConclusion(run.Conclusion) {
+			passing = append(passing, run)
+		}
+	}
+	return passing, running
 }
