@@ -8,8 +8,9 @@ source_repo=$4
 ref=$5
 jobs=$6
 min_free_gib=$7
-required_os=$8
-shift 8
+when_low=$8
+required_os=$9
+shift 9
 
 lock_busy_message='den-build: another routed build holds the worker lock'
 
@@ -22,13 +23,26 @@ fail() {
     exit 1
 }
 
-check_disk() {
+has_space() {
     local directory=$root available
     while [[ ! -d "$directory" ]]; do directory=$(dirname -- "$directory"); done
     [[ -w "$directory" ]] || fail "build directory $directory is not writable"
     available=$(df --output=avail -B1 -- "$directory" | tail -n 1)
-    ((available >= min_free_gib * 1024 * 1024 * 1024)) ||
-        fail "$directory has less than ${min_free_gib} GiB free"
+    ((available >= min_free_gib * 1024 * 1024 * 1024))
+}
+
+check_disk() {
+    has_space || fail "$root has less than ${min_free_gib} GiB free"
+}
+
+# For a worker with a small build volume. The caller holds the worker lock.
+clear_checkouts() {
+    local checkout
+    for checkout in "$root"/*/checkout; do
+        [[ "$(git config --file "$checkout/.git/config" --get den-build.managed 2>/dev/null)" == true ]] || continue
+        printf 'den-build: less than %s GiB free. Deleting %s and its caches.\n' "$min_free_gib" "$checkout" >&2
+        rm -rf -- "$checkout"
+    done
 }
 
 if [[ "$mode" == probe ]]; then
@@ -39,7 +53,8 @@ if [[ "$mode" == probe ]]; then
         [[ "$required_os" == "$ID" || "$required_os" == "$ID-$VERSION_ID" ]] ||
             fail "lane requires $required_os (found $ID-$VERSION_ID)"
     fi
-    check_disk
+    # A worker that clears its checkouts makes room when the lane starts.
+    has_space || [[ "$when_low" == clear ]] || check_disk
     if [[ "$source_repo" == /* ]]; then
         [[ "$(git -C "$source_repo" cat-file -t "$ref" 2>/dev/null)" == commit ]] ||
             fail "commit $ref is not available from $source_repo"
@@ -114,6 +129,7 @@ flock -n -E 75 9 || {
         *) fail "could not acquire the worker lock in $root" ;;
     esac
 }
+[[ "$when_low" != clear ]] || has_space || clear_checkouts
 check_disk
 
 # SSH keeps stdin open while the CLI is alive. On disconnect, stop the whole

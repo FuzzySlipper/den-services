@@ -112,13 +112,13 @@ Use `--config FILE` or `DEN_BUILD_CONFIG_PATH` to select a different file.
 The config maps repositories and headless lanes to their scripts or CI
 commands, required toolchain probes, and minimum free disk space. Engine's
 `verify` and `verify-csharp` lanes select llvmpipe through `VK_DRIVER_FILES`
-so their Vulkan rendering can run alongside ComfyUI on the Strix workers.
+so their Vulkan rendering can run alongside ComfyUI on the workers that have it.
 `shader-matrix` validates shaders without creating a device. The `pair` lane builds
 and exercises the SDK/runtime archive on Ubuntu 26.04 LTS and prints its
 worker-local output path. A lane's `os` is either an `/etc/os-release` `ID`
 (any release) or `ID-VERSION_ID`. The pair lane pins `ubuntu-26.04` so
-published pairs keep the LTS glibc baseline, and den-nimo and den-m5 (Ubuntu
-26.10) are refused for it. Run GPU, window and performance lanes on their usual hosts.
+published pairs keep the LTS glibc baseline, and only den-k8 has both that release and the lane's tools. Run
+GPU, window and performance lanes on their usual hosts.
 
 The router tries quiet workers first, then workers with queued work, then
 workers with running work. It uses CPU load to order workers in each group.
@@ -131,11 +131,17 @@ wait for a worker, or press Ctrl+C to cancel. Use `--no-wait` for an immediate
 result when capacity is unavailable. Older config files can enable waiting by
 adding `"wait_for_worker": true`.
 
+den-m5 is off build duty (`"enabled": false`) since 2026-12-23, while the Engine
+campaign renders on it. A Strix Halo GPU shares memory and power with the CPU,
+so a build there spoils the campaign's timings. Set it back to `true` here and
+in the installed config when the campaign ends.
+
 On den-nimo and den-m5, a pending or running ComfyUI prompt lowers the
 build worker's priority. Either host can run a build alongside ComfyUI
 when the preferred workers cannot take the lane. Each host still takes one
 routed lane at a time. Both Strix hosts use 16 tool jobs when Resources
-reports them quiet and 8 when it reports work. den-k8 uses 8 jobs. The
+reports them quiet and 8 when it reports work. den-k8 uses 8 jobs and gpu-lab
+16 of its 24 threads, which leaves some for Patch's desktop. The
 router picks the count at launch and records it in the work log.
 
 `jobs` is the tool parallelism setting, and optional `jobs_when_busy`
@@ -151,6 +157,17 @@ installs SSH access, sudo, and the Rust, .NET, Node and pnpm toolchains these
 lanes probe for. Enable a worker entry after provisioning it. Both were
 enabled on 2026-11-11 after provisioning. The configured job count caps Cargo, Rust test,
 CMake and .NET parallelism on the worker.
+
+gpu-lab is the WSL lab on Patch's desktop, and Patch's models fill most of its
+disk. Its builds run as the user `den-build` in an Ubuntu 26.04 system of their
+own, because the Engine's renderer tests fail on the older Mesa of the lab's
+24.04. That system, the checkouts and the caches are all on a fixed 64 GiB
+volume at `/srv/den-build`, so builds cannot take more than that. When less than the host's `min_free_gib` is free as a lane starts, the worker deletes
+its checkouts with their caches, and that lane builds from cold. It has no login
+to den-agents: with `push_from`, den-tool pushes the commit to `source_root` on
+the worker before it checks it. Dagger lanes copy their inputs from den-agents,
+so their toolchain check refuses gpu-lab. server-access
+`gpu-lab/build-worker/provision` sets the worker up.
 
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.
 It resets the checkout to the requested commit and removes generated files

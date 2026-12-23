@@ -106,6 +106,11 @@ func selectBuildHost(ctx context.Context, client *ResourcesClient, config buildC
 func probeBuildHost(ctx context.Context, config buildConfig, job buildJob, host buildHost, checks []string) (bool, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(config.ProbeTimeoutSeconds)*time.Second)
 	defer cancel()
+	if host.PushFrom != "" {
+		if err := job.pushSource(probeCtx, host); err != nil {
+			return false, err
+		}
+	}
 	output, err := runProbeCommand(probeCtx, job.remoteArgv(host, "probe", checks), nil)
 	return strings.TrimSpace(string(output)) == buildLockBusy, err
 }

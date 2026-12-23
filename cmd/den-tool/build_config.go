@@ -22,13 +22,20 @@ type buildConfig struct {
 }
 
 type buildHost struct {
-	ID            string   `json:"id"`
-	Enabled       bool     `json:"enabled"`
-	SSH           []string `json:"ssh"`
-	SourceRoot    string   `json:"source_root"`
-	BuildRoot     string   `json:"build_root"`
-	Jobs          int      `json:"jobs"`
-	JobsWhenBusy  int      `json:"jobs_when_busy"`
+	ID           string   `json:"id"`
+	Enabled      bool     `json:"enabled"`
+	SSH          []string `json:"ssh"`
+	SourceRoot   string   `json:"source_root"`
+	BuildRoot    string   `json:"build_root"`
+	Jobs         int      `json:"jobs"`
+	JobsWhenBusy int      `json:"jobs_when_busy"`
+	// PushFrom is a directory of repositories on this machine. den-tool pushes
+	// the commit from there to SourceRoot on a worker that cannot fetch it.
+	PushFrom string `json:"push_from"`
+	// MinFreeGiB replaces the lanes' min_free_gib on a worker with a small build
+	// volume. That worker deletes its checkouts, kept caches included, when a
+	// lane would start with less than this free.
+	MinFreeGiB    int      `json:"min_free_gib"`
 	MaxGPUPercent *float64 `json:"max_gpu_percent"`
 }
 
@@ -79,6 +86,12 @@ func (c buildConfig) validate() error {
 		hosts[host.ID] = true
 		if host.JobsWhenBusy < 0 || host.JobsWhenBusy > host.Jobs {
 			return fmt.Errorf("host %s: jobs_when_busy must be between 0 and jobs", host.ID)
+		}
+		if host.PushFrom != "" && (!path.IsAbs(host.PushFrom) || !path.IsAbs(host.SourceRoot)) {
+			return fmt.Errorf("host %s: push_from needs an absolute path, and an absolute source_root on the worker", host.ID)
+		}
+		if host.MinFreeGiB < 0 {
+			return fmt.Errorf("host %s: min_free_gib must be positive when set", host.ID)
 		}
 		if limit := host.MaxGPUPercent; limit != nil && (*limit < 0 || *limit > 100) {
 			return fmt.Errorf("host %s: max_gpu_percent must be between 0 and 100", host.ID)

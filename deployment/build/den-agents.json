@@ -22,12 +22,22 @@
     },
     {
       "id": "den-m5",
-      "enabled": true,
+      "enabled": false,
       "ssh": ["den-m5"],
       "source_root": "agent@den-agents:/home/agent/dev",
       "build_root": "/home/agent/.local/state/den-build",
       "jobs": 16,
       "jobs_when_busy": 8
+    },
+    {
+      "id": "gpu-lab",
+      "enabled": true,
+      "ssh": ["-F", "~/server-access/gpu-lab/config", "-i", "~/server-access/gpu-lab/identity", "-o", "UserKnownHostsFile=~/server-access/gpu-lab/known_hosts", "-l", "den-build", "target"],
+      "push_from": "/home/agent/dev",
+      "source_root": "/srv/den-build/source",
+      "build_root": "/srv/den-build/work",
+      "jobs": 16,
+      "min_free_gib": 24
     }
   ],
   "toolchains": {
@@ -37,7 +47,7 @@
     "dotnet10": "dotnet --list-sdks | grep -E '^10\\.'",
     "csharp-sdk": "type -P clang jq unzip rg python3 && find /usr/lib -name libclang.so -print -quit | grep .",
     "engine-pair": "type -P cmake ninja node pnpm curl && node -e 'const [major, minor] = process.versions.node.split(\".\").map(Number); process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1)' && pnpm --version && pkg-config --exists --print-errors fontconfig libudev",
-    "dagger": "type -P node npm python3 rsync zstd ssh curl && node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 22 ? 0 : 1)'"
+    "dagger": "type -P node npm python3 rsync zstd ssh curl && ssh -o BatchMode=yes -o ConnectTimeout=5 den-agents true && node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 22 ? 0 : 1)'"
   },
   "repositories": {
     "rusty-engine": {

@@ -466,6 +466,92 @@ exit "$(cat status)"
 	}
 }
 
+// A worker with push_from has no access to this machine, and one with
+// min_free_gib drops its checkouts instead of refusing lanes when space is low.
+func TestBuildPushesCommitAndClearsSmallWorker(t *testing.T) {
+	for _, name := range []string{"bash", "git", "flock"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("requires Linux build tools: %v", err)
+		}
+	}
+	base := t.TempDir()
+	bin := filepath.Join(base, "bin")
+	root := filepath.Join(base, "work")
+	unmanaged := filepath.Join(root, "mine", "checkout", "keep-me")
+	for _, directory := range []string{bin, filepath.Dir(unmanaged)} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBuildTestFile(t, unmanaged, "", 0o644)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("RUSTUP_TOOLCHAIN", "")
+	writeBuildTestFile(t, filepath.Join(bin, "ssh"), "#!/usr/bin/env bash\nexec bash -c \"${@: -1}\"\n", 0o755)
+	freeGiB := filepath.Join(base, "free-gib")
+	t.Setenv("BUILD_TEST_FREE_GIB", freeGiB)
+	t.Setenv("BUILD_TEST_CACHE", filepath.Join(root, "sample", "checkout", "target"))
+	// The fixture's free space comes back when the cache is gone.
+	writeBuildTestFile(t, filepath.Join(bin, "df"), `#!/usr/bin/env bash
+free=100
+if [[ -e "$BUILD_TEST_CACHE" ]]; then free=$(cat "$BUILD_TEST_FREE_GIB"); fi
+printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
+`, 0o755)
+
+	projects := filepath.Join(base, "it's dev")
+	source := filepath.Join(projects, "sample")
+	if err := os.MkdirAll(projects, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	buildTestGit(t, base, "init", "-q", source)
+	buildTestGit(t, source, "commit", "-qm", "first", "--allow-empty")
+	job := buildJob{
+		repo: "sample", lane: "verify", ref: buildTestGit(t, source, "rev-parse", "HEAD"),
+		repository: buildRepository{Keep: []string{"target"}},
+		settings: buildLane{
+			Command:    []string{"bash", "-c", "if [[ -d target ]]; then echo warm; else echo cold; fi; mkdir -p target; touch target/cache"},
+			MinFreeGiB: 64,
+		},
+	}
+	config := buildConfig{ProbeTimeoutSeconds: 10, Hosts: []buildHost{{
+		ID: "worker", Enabled: true, SSH: []string{"-F", "some config", "worker"}, Jobs: 2, MinFreeGiB: 20,
+		PushFrom: projects, SourceRoot: filepath.Join(base, "source"), BuildRoot: root,
+	}}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == resourcesPath("state") {
+			_, _ = io.WriteString(w, `{"hosts":[{"id":"worker","status":"quiet"}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"run"}`)
+	}))
+	defer server.Close()
+	client, err := NewResourcesClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, run := range []struct{ free, output string }{
+		{free: "100", output: "cold\n"},
+		{free: "20", output: "warm\n"},
+		{free: "19", output: "cold\n"},
+	} {
+		writeBuildTestFile(t, freeGiB, run.free, 0o644)
+		var stdout, stderr bytes.Buffer
+		if code := runBuild(t.Context(), job, config, "", false, client, &stdout, &stderr); code != 0 || stdout.String() != run.output {
+			t.Fatalf("with %s GiB free: exit %d, output %q, want %q. stderr: %s", run.free, code, stdout.String(), run.output, stderr.String())
+		}
+	}
+	if _, err := os.Stat(unmanaged); err != nil {
+		t.Fatalf("clearing touched a checkout that den-build does not manage: %v", err)
+	}
+
+	job.ref = strings.Repeat("1", 40)
+	var stdout, stderr bytes.Buffer
+	if code := runBuild(t.Context(), job, config, "", false, client, &stdout, &stderr); code == 0 ||
+		!strings.Contains(stderr.String(), "push commit "+job.ref) {
+		t.Fatalf("unknown commit: exit %d, stderr %s", code, stderr.String())
+	}
+}
+
 func buildTestGit(t *testing.T, directory string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", directory, "-c", "user.name=Build test", "-c", "user.email=build@test.invalid"}, args...)...)
