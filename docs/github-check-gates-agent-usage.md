@@ -65,13 +65,32 @@ A gate is for a task's commit on its `ref`, but its required checks may pass on
 code that contains that commit rather than on the commit itself. When a
 required check is missing, cancelled, or failed on the gated commit, Review
 reads later commits of `ref` that contain it and accepts a passing run there.
-It reads the later commits that have a passing or still-running Actions
-workflow run, nearest first, plus the ref head, at most
-`github.later_commit_limit` of them; without Actions access it reads the
-nearest commits plus the head. Workflow runs are paged newest first until the
-gated commit's own runs are reached (at most five pages of 100). These bounds
-keep GitHub API use per poll small; the ref head is always read, so a check
-that eventually passes on the head always satisfies the gate.
+
+Each required check that is still needed gets its own search, so a check that
+passes on most commits cannot hide one that passes rarely:
+
+- Review learns which workflow supplies a check from the check runs it reads.
+  For a known workflow it reads the nearest later commits where that workflow
+  passed, then those where it is still running, plus the ref head, at most
+  `github.later_commit_limit` for each of the two.
+- For a check no workflow is known to supply, it reads the nearest pass of each
+  workflow in turn. A workflow that turns out not to supply the check is then
+  left out, so it takes up no place.
+- Without Actions access it reads the nearest commits plus the head, at most
+  `github.later_commit_limit` in all.
+
+The search stops as soon as every check has a pass. The ref head is always read
+before Review gives up, so a check that eventually passes on the head always
+satisfies the gate.
+
+One pass is bounded, because every pending gate is polled about every 30
+seconds: at most 20 later commits read, five pages of 100 later commits (the
+first page and the newest four when there are more), and five pages of 100
+workflow runs, newest first, stopping at the gated commit's own runs. When a
+bound leaves something out and the gate has not passed, its summary says so
+("The search for passes on later commits was cut off: ...") and names what was
+not covered.
+
 Several tasks can therefore land as separate commits in one push and share the
 head's slow or serialized checks.
 

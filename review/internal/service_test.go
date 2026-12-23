@@ -1976,6 +1976,7 @@ func TestPollGitHubCheckGateFailsInvalidRequiredNamesAfterGrace(t *testing.T) {
 			{Name: "Verify Postgres Backend", Status: "completed", Conclusion: "success", URL: "https://github.test/postgres"},
 		},
 		MissingRequiredChecks: []string{"CI"}, AllObservedChecksTerminal: true,
+		SearchCutOff: "The search for passes on later commits was cut off: 300 of 800 later commits were not listed",
 	}}
 	service.ConfigureGitHubChecks(github, GitHubCheckOptions{
 		DefaultTimeout: time.Hour, MaxTimeout: 2 * time.Hour,
@@ -2006,7 +2007,8 @@ func TestPollGitHubCheckGateFailsInvalidRequiredNamesAfterGrace(t *testing.T) {
 	}
 	if len(messages.appended) != 1 || !strings.Contains(messages.appended[0].Content, "Verify Offline") ||
 		!strings.Contains(messages.appended[0].Content, GitHubCheckTerminalReasonRequiredChecksMissing) ||
-		!strings.Contains(messages.appended[0].Content, "paths filter") {
+		!strings.Contains(messages.appended[0].Content, "paths filter") ||
+		!strings.Contains(messages.appended[0].Content, "300 of 800 later commits were not listed.") {
 		t.Fatalf("evidence = %+v", messages.appended)
 	}
 }

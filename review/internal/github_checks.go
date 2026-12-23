@@ -17,6 +17,7 @@ import (
 
 const (
 	workflowRunPageSize = 100
+	comparePageSize     = 100
 	maxWorkflowRunPages = 5
 )
 
@@ -64,41 +65,16 @@ func (c *GitHubClient) CheckChange(ctx context.Context, query GitHubChangeQuery)
 	if len(needed) == 0 || ref == "" || query.LaterCommitLimit <= 0 {
 		return evaluateGitHubChangeRuns(own, nil, query.RequiredChecks), nil
 	}
-	laterCommits, err := c.laterCommitsOnRef(ctx, query.Repository, query.CommitSHA, ref)
+	search, err := c.searchLaterCommits(ctx, query, ref, own, needed)
 	if err != nil {
 		return GitHubCheckResult{}, err
 	}
-	branchRuns, actionsReadable, err := c.branchWorkflowRuns(ctx, query.Repository, ref, query.CommitSHA)
-	if err != nil {
-		return GitHubCheckResult{}, err
-	}
-	ownWorkflowRuns := branchRuns
-	if actionsReadable && len(laterCommits) > 1 && len(branchRuns) > 0 && len(branchRuns)%workflowRunPageSize == 0 {
-		runs, readable, err := c.commitWorkflowRuns(ctx, query.Repository, query.CommitSHA)
-		if err != nil {
-			return GitHubCheckResult{}, err
-		}
-		if readable {
-			ownWorkflowRuns = runs
-		}
-	}
-	candidates := laterCandidateCommits(query.CommitSHA, laterCommits, ownWorkflowRuns, branchRuns, actionsReadable, query.LaterCommitLimit)
-	later := make([]commitCheckRuns, 0, len(candidates))
-	for _, sha := range candidates {
-		runs, err := c.commitCheckRuns(ctx, query.Repository, sha)
-		if err != nil {
-			return GitHubCheckResult{}, err
-		}
-		later = append(later, commitCheckRuns{SHA: sha, Runs: runs})
-		if laterCommitsSatisfy(later, needed) {
-			break
-		}
-	}
-	result := evaluateGitHubChangeRuns(own, later, query.RequiredChecks)
+	later := search.commits()
+	result := evaluateGitHubChangeRuns(own, later, query.RequiredChecks).withSearchCutOff(search.cutOff())
 	if result.Status != GitHubCheckGateStatusPending || len(result.MissingRequiredChecks) == 0 {
 		return result, nil
 	}
-	active := workflowRunsActive(branchRuns, query.CommitSHA, laterCommits)
+	active := workflowRunsActive(search.runs, query.CommitSHA, search.later.shas)
 	if result.AllObservedChecksTerminal && active {
 		// A workflow run waiting in a concurrency group has no check runs yet,
 		// so a missing name is not proof of a misnamed check while any run
@@ -106,15 +82,15 @@ func (c *GitHubClient) CheckChange(ctx context.Context, query GitHubChangeQuery)
 		result.AllObservedChecksTerminal = false
 		result.Summary += ". Workflow runs for this change are still queued or running."
 	}
-	if active || !actionsReadable || !githubRunsCompleted(own) {
+	if active || !search.actionsReadable || !githubRunsCompleted(own) {
 		return result, nil
 	}
-	earlier, err := c.earlierPathFilteredPasses(ctx, query, laterCommits, result.MissingRequiredChecks)
+	earlier, err := c.earlierPathFilteredPasses(ctx, query, search.later.shas, result.MissingRequiredChecks)
 	if err != nil {
 		return GitHubCheckResult{}, err
 	}
 	if len(earlier) > 0 {
-		result = evaluateGitHubGateRuns(own, later, earlier, query.RequiredChecks)
+		result = evaluateGitHubGateRuns(own, later, earlier, query.RequiredChecks).withSearchCutOff(search.cutOff())
 	}
 	return result, nil
 }
@@ -189,10 +165,11 @@ func workflowRunsActive(runs []githubWorkflowRunResponse, commitSHA string, late
 
 // laterCandidateCommits chooses which later containing commits to read check
 // runs for, nearest first, at most limit. With Actions readable it picks the
-// commits that have a passing or running run of a workflow that did not succeed
-// on the gated commit, falling back to any passing or running workflow run when
-// no later commit matches, plus the ref head. Otherwise it falls back to the
-// nearest commits plus the head.
+// commits that have a passing or running run in runs of a workflow that did not
+// succeed on the gated commit, falling back to any passing or running workflow
+// run when no later commit matches, plus the ref head. Otherwise it falls back
+// to the nearest commits plus the head. laterCommitSearch narrows runs to the
+// workflows that matter for one check.
 func laterCandidateCommits(commitSHA string, later []string, ownRuns []githubWorkflowRunResponse, runs []githubWorkflowRunResponse, actionsReadable bool, limit int) []string {
 	if limit <= 0 || len(later) == 0 {
 		return nil
@@ -310,7 +287,10 @@ func (c *GitHubClient) commitCheckRunsFromActions(ctx context.Context, repositor
 		if err != nil {
 			return nil, err
 		}
-		checkRuns = append(checkRuns, jobs...)
+		for _, job := range jobs {
+			job.CheckSuite.ID = run.CheckSuiteID
+			checkRuns = append(checkRuns, job)
+		}
 	}
 	return checkRuns, nil
 }
@@ -332,25 +312,38 @@ func (c *GitHubClient) workflowRunJobs(ctx context.Context, repository string, r
 
 // laterCommitsOnRef returns commits of ref that contain commitSHA, nearest
 // first and ending at the ref head. It returns none when ref does not contain
-// commitSHA, is identical to it, or cannot be compared.
-func (c *GitHubClient) laterCommitsOnRef(ctx context.Context, repository string, commitSHA string, ref string) ([]string, error) {
-	var payload githubCompareResponse
+// commitSHA, is identical to it, or cannot be compared. GitHub lists them oldest
+// first, so when there are more than maxLaterCommitPages hold it skips pages
+// after the first: the newest commits are the ones branchWorkflowRuns covers.
+func (c *GitHubClient) laterCommitsOnRef(ctx context.Context, repository string, commitSHA string, ref string) (refCommits, error) {
+	var later refCommits
 	basehead := url.PathEscape(commitSHA) + "..." + strings.ReplaceAll(url.PathEscape(ref), "%2F", "/")
-	if err := c.getJSON(ctx, "/repos/"+repository+"/compare/"+basehead+"?per_page=100", &payload); err != nil {
-		var githubErr *GitHubHTTPError
-		if errors.As(err, &githubErr) && ignorableCompareError(githubErr) {
-			return nil, nil
+	for page, lastPage := 1, 1; page <= lastPage; page++ {
+		var payload githubCompareResponse
+		requestPath := fmt.Sprintf("/repos/%s/compare/%s?per_page=%d&page=%d", repository, basehead, comparePageSize, page)
+		if err := c.getJSON(ctx, requestPath, &payload); err != nil {
+			var githubErr *GitHubHTTPError
+			if errors.As(err, &githubErr) && ignorableCompareError(githubErr) {
+				return refCommits{}, nil
+			}
+			return refCommits{}, err
 		}
-		return nil, err
+		if payload.Status != "ahead" {
+			return refCommits{}, nil
+		}
+		for _, commit := range payload.Commits {
+			later.shas = append(later.shas, strings.ToLower(commit.SHA))
+		}
+		if page > 1 {
+			continue
+		}
+		lastPage = max(1, (payload.TotalCommits+comparePageSize-1)/comparePageSize)
+		if skippedPages := lastPage - maxLaterCommitPages; skippedPages > 0 {
+			later.skipped = skippedPages * comparePageSize
+			page += skippedPages
+		}
 	}
-	if payload.Status != "ahead" {
-		return nil, nil
-	}
-	shas := make([]string, 0, len(payload.Commits))
-	for _, commit := range payload.Commits {
-		shas = append(shas, strings.ToLower(commit.SHA))
-	}
-	return shas, nil
+	return later, nil
 }
 
 func ignorableCompareError(err *GitHubHTTPError) bool {
@@ -514,6 +507,8 @@ type githubWorkflowRunResponse struct {
 	Event      string `json:"event"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+	// CheckSuiteID is the suite holding the check runs of this run's jobs.
+	CheckSuiteID int64 `json:"check_suite_id"`
 }
 
 type githubWorkflowJobsResponse struct {
@@ -532,9 +527,10 @@ type githubWorkflowJobResponse struct {
 }
 
 type githubCompareResponse struct {
-	Status  string                `json:"status"`
-	Commits []githubCompareCommit `json:"commits"`
-	Files   []githubCompareFile   `json:"files"`
+	Status       string                `json:"status"`
+	TotalCommits int                   `json:"total_commits"`
+	Commits      []githubCompareCommit `json:"commits"`
+	Files        []githubCompareFile   `json:"files"`
 }
 
 type githubCompareCommit struct {
@@ -557,7 +553,10 @@ type githubCheckRunResponse struct {
 	CreatedAt   *time.Time `json:"created_at"`
 	StartedAt   *time.Time `json:"started_at"`
 	CompletedAt *time.Time `json:"completed_at"`
-	Output      struct {
+	CheckSuite  struct {
+		ID int64 `json:"id"`
+	} `json:"check_suite"`
+	Output struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
 	} `json:"output"`
@@ -581,16 +580,6 @@ func checksNeedingLaterCommits(own []githubCheckRunResponse, requiredChecks []st
 		needed = append(needed, name)
 	}
 	return needed
-}
-
-func laterCommitsSatisfy(later []commitCheckRuns, needed []string) bool {
-	latest := latestRunsPerCommit(later)
-	for _, name := range needed {
-		if _, ok := firstLaterSuccess(latest, name); !ok {
-			return false
-		}
-	}
-	return true
 }
 
 // evaluateGitHubCheckRuns decides required checks from one commit's runs.
@@ -700,6 +689,21 @@ func evaluateGitHubGateRuns(own []githubCheckRunResponse, later []commitCheckRun
 		Summary: summary, TerminalReason: GitHubCheckTerminalReasonChecksPassed,
 		ObservedCheckRuns: observedRuns, AllObservedChecksTerminal: allObservedTerminal,
 	}
+}
+
+// withSearchCutOff adds to a result that has not passed why the search for
+// passes on later commits was incomplete, if it was.
+func (r GitHubCheckResult) withSearchCutOff(cutOff string) GitHubCheckResult {
+	if cutOff == "" || r.Status == GitHubCheckGateStatusPassed {
+		return r
+	}
+	r.SearchCutOff = cutOff
+	if r.FailureSummary != "" {
+		r.FailureSummary += ". " + cutOff
+	} else {
+		r.Summary += ". " + cutOff
+	}
+	return r
 }
 
 func latestGitHubCheckRunsByName(runs []githubCheckRunResponse) map[string]githubCheckRunResponse {

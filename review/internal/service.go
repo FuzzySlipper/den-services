@@ -210,7 +210,7 @@ type GitHubCheckOptions struct {
 	EventWaitMax      time.Duration
 	EventWaitPoll     time.Duration
 	// LaterCommitLimit bounds how many later commits of a gate's ref are read
-	// when a check is missing, cancelled, or failed on the gated commit.
+	// for each check that is missing, cancelled, or failed on the gated commit.
 	// Zero disables later-commit satisfaction.
 	LaterCommitLimit int
 }
@@ -1353,6 +1353,9 @@ func (s *Service) evaluateGitHubCheckGate(ctx context.Context, gate *GitHubCheck
 		result.Summary = "Required GitHub checks never ran for this commit, or their names do not match the observed check runs."
 		result.FailureSummary = "Missing required checks: " + strings.Join(result.MissingRequiredChecks, ", ") + ". Observed check runs: " + strings.Join(githubCheckRunNames(result.ObservedCheckRuns), ", ") + ". " +
 			"If the name is right, its workflow probably did not run for this commit, for example because a paths filter skipped it: resubmit without that check, or run the workflow on the ref."
+		if result.SearchCutOff != "" {
+			result.FailureSummary += " " + result.SearchCutOff + "."
+		}
 	}
 	if result.Status == GitHubCheckGateStatusPending {
 		pending := GitHubCheckResult{

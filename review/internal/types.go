@@ -144,14 +144,16 @@ func validationError(err error, code string, field string, topic string) *Servic
 	}
 }
 
-func (e *ServiceError) Error() string       { return e.err.Error() }
-func (e *ServiceError) Unwrap() error       { return e.err }
-func (e *ServiceError) Code() string        { return e.code }
-func (e *ServiceError) Field() string       { return e.field }
-func (e *ServiceError) DocsRef() string     { return e.docsRef }
-func (e *ServiceError) HTTPStatus() int     { return e.status }
-func badRequest(err error) error            { return NewServiceError(err, "bad_request", http.StatusBadRequest) }
+func (e *ServiceError) Error() string   { return e.err.Error() }
+func (e *ServiceError) Unwrap() error   { return e.err }
+func (e *ServiceError) Code() string    { return e.code }
+func (e *ServiceError) Field() string   { return e.field }
+func (e *ServiceError) DocsRef() string { return e.docsRef }
+func (e *ServiceError) HTTPStatus() int { return e.status }
+func badRequest(err error) error        { return NewServiceError(err, "bad_request", http.StatusBadRequest) }
+
 func notFound(err error, code string) error { return NewServiceError(err, code, http.StatusNotFound) }
+
 func conflict(err error, code string) error { return NewServiceError(err, code, http.StatusConflict) }
 
 type ReviewRound struct {
@@ -380,6 +382,9 @@ type GitHubCheckResult struct {
 	ObservedCheckRuns         []GitHubCheckRun
 	MissingRequiredChecks     []string
 	AllObservedChecksTerminal bool
+	// SearchCutOff says why some later commits were not considered. It is empty
+	// when all were, and already part of Summary or FailureSummary.
+	SearchCutOff string
 }
 
 // ReopenGitHubCheckGateRequest returns a failed or timed-out gate to pending as
@@ -396,10 +401,11 @@ type ReopenGitHubCheckGateRequest struct {
 // GitHubChangeQuery asks whether required checks passed on code containing
 // CommitSHA: the commit itself or, for checks it lacks, a later commit of Ref.
 type GitHubChangeQuery struct {
-	Repository       string
-	CommitSHA        string
-	Ref              string
-	RequiredChecks   []string
+	Repository     string
+	CommitSHA      string
+	Ref            string
+	RequiredChecks []string
+	// LaterCommitLimit bounds the later commits read for each check it lacks.
 	LaterCommitLimit int
 }
 
