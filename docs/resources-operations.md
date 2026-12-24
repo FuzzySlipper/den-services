@@ -170,6 +170,11 @@ worker once the worker's toolchain and lock checks pass. Dagger lanes copy their
 inputs from den-agents, so their toolchain check refuses gpu-lab. server-access
 `gpu-lab/build-worker/provision` sets the worker up.
 
+`lanes` on a host names the only lanes it takes, such as
+`["rusty-engine/verify"]`. The router never connects to it for any other lane, so
+it never receives another repository. A rented machine must have it: it takes
+only public repositories, and never `pair`, whose archives are published.
+
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.
 It resets the checkout to the requested commit and removes generated files
 except the cache directories named in `keep` (Engine keeps `target/`).

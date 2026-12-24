@@ -37,6 +37,9 @@ type buildHost struct {
 	// lane would start with less than this free.
 	MinFreeGiB    int      `json:"min_free_gib"`
 	MaxGPUPercent *float64 `json:"max_gpu_percent"`
+	// Lanes names the only lanes this worker takes, as REPO/LANE. No other
+	// repository is ever pushed to it. Unset, it takes every lane.
+	Lanes []string `json:"lanes"`
 }
 
 type buildRepository struct {
@@ -92,6 +95,15 @@ func (c buildConfig) validate() error {
 		}
 		if host.MinFreeGiB < 0 {
 			return fmt.Errorf("host %s: min_free_gib must be positive when set", host.ID)
+		}
+		if host.Lanes != nil && len(host.Lanes) == 0 {
+			return fmt.Errorf("host %s: lanes must name at least one lane when set", host.ID)
+		}
+		for _, name := range host.Lanes {
+			repo, lane, _ := strings.Cut(name, "/")
+			if _, ok := c.Repositories[repo].Lanes[lane]; !ok {
+				return fmt.Errorf("host %s: unknown lane %q", host.ID, name)
+			}
 		}
 		if limit := host.MaxGPUPercent; limit != nil && (*limit < 0 || *limit > 100) {
 			return fmt.Errorf("host %s: max_gpu_percent must be between 0 and 100", host.ID)

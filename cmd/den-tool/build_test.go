@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -529,6 +530,24 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 		t.Fatal(err)
 	}
 
+	// A worker that names its lanes gets nothing of any other repository.
+	elsewhere := config
+	elsewhere.Hosts = slices.Clone(config.Hosts)
+	elsewhere.Hosts[0].Lanes = []string{"public/verify"}
+	for _, onlyHost := range []string{"", "worker"} {
+		var stderr bytes.Buffer
+		if code := runBuild(t.Context(), job, elsewhere, onlyHost, true, client, io.Discard, &stderr); code == 0 ||
+			!strings.Contains(stderr.String(), "worker: takes only public/verify") {
+			t.Fatalf("lane outside the worker's lanes: exit %d, stderr %s", code, stderr.String())
+		}
+	}
+	for _, directory := range []string{config.Hosts[0].SourceRoot, filepath.Join(root, "sample")} {
+		if _, err := os.Stat(directory); !os.IsNotExist(err) {
+			t.Fatalf("a lane the worker does not take left %s on it: %v", directory, err)
+		}
+	}
+	config.Hosts[0].Lanes = []string{"sample/verify"}
+
 	refused := job
 	refused.settings.Toolchains = []string{"missing"}
 	var refusal bytes.Buffer
@@ -577,5 +596,22 @@ func writeBuildTestFile(t *testing.T, path string, contents string, mode os.File
 	t.Helper()
 	if err := os.WriteFile(path, []byte(contents), mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBuildConfigRefusesUnknownHostLanes(t *testing.T) {
+	config := buildConfig{
+		ProbeTimeoutSeconds: 1,
+		Repositories:        map[string]buildRepository{"sample": {Lanes: map[string]buildLane{"verify": {Command: []string{"true"}, MinFreeGiB: 1}}}},
+	}
+	for lane, valid := range map[string]bool{"sample/verify": true, "sample/other": false, "sample": false, "other/verify": false} {
+		config.Hosts = []buildHost{{ID: "worker", SSH: []string{"worker"}, SourceRoot: "/source", BuildRoot: "/work", Jobs: 1, Lanes: []string{lane}}}
+		if err := config.validate(); (err == nil) != valid {
+			t.Errorf("lane %q: %v", lane, err)
+		}
+	}
+	config.Hosts[0].Lanes = []string{}
+	if config.validate() == nil {
+		t.Error("an empty list of lanes must not mean every lane")
 	}
 }

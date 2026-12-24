@@ -58,7 +58,9 @@ func selectBuildHost(ctx context.Context, client *ResourcesClient, config buildC
 	if err := json.Unmarshal(payload, &state); err != nil {
 		return buildHost{}, false, fmt.Errorf("decode build host activity: %w", err)
 	}
-	candidates, busy, skipped := rankBuildHosts(config.Hosts, state, onlyHost)
+	hosts, refused := hostsForLane(config.Hosts, job, onlyHost)
+	candidates, busy, skipped := rankBuildHosts(hosts, state, onlyHost)
+	skipped = append(refused, skipped...)
 	var checks []string
 	for _, name := range job.settings.Toolchains {
 		checks = append(checks, name, config.Toolchains[name])
@@ -114,6 +116,18 @@ func probeBuildHost(ctx context.Context, config buildConfig, job buildJob, host 
 	// Only a worker that would take the lane gets the commit. A repository can
 	// be large, and the worker's volume small.
 	return false, job.pushSource(probeCtx, host)
+}
+
+// hostsForLane drops the workers whose lanes setting leaves this one out.
+func hostsForLane(all []buildHost, job buildJob, onlyHost string) (hosts []buildHost, refused []string) {
+	for _, host := range all {
+		if host.Lanes == nil || slices.Contains(host.Lanes, job.repo+"/"+job.lane) {
+			hosts = append(hosts, host)
+		} else if host.Enabled && (onlyHost == "" || host.ID == onlyHost) {
+			refused = append(refused, host.ID+": takes only "+strings.Join(host.Lanes, ", "))
+		}
+	}
+	return hosts, refused
 }
 
 func rankBuildHosts(hosts []buildHost, state buildResourcesState, onlyHost string) ([]buildCandidate, []buildHost, []string) {
