@@ -259,9 +259,11 @@ checkout. The log streams to the caller and the command returns the lane's
 exit code. The Resources ledger shows the worker, repo, lane, commit, and
 completion state.
 
-Lanes that select Rust `stable` check for updates with rustup while holding
-the worker's build lock. The log records the compiler version. If the
-update fails, the worker warns and uses the installed stable toolchain.
+A lane that selects Rust `stable` builds with the version the commit names in
+`rust-toolchain.toml`, as GitHub's checks do; rustup installs it on the worker
+if it is missing. For a commit that names none, the worker checks for a newer
+stable first. If that update fails, it warns and uses the installed stable. Both
+happen under the worker's build lock, and the log records the compiler version.
 
 Rusty Dagger provides `ruleset`, `ruleset-1` through `ruleset-3`,
 `import-suite`, `verify` and `data`. From the Dagger checkout,

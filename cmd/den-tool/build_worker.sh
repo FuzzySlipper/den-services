@@ -107,8 +107,13 @@ run_build() {
 
     export DEN_BUILD_OUTPUT_DIR="$root/$repo/outputs/$run_id"
     printf 'den-build: %s at %s\n' "$checkout" "$ref" >&2
-    if [[ "${RUSTUP_TOOLCHAIN:-}" == stable ]]; then
-        # The supervisor holds the worker lock through the refresh and the lane.
+    # The supervisor holds the worker lock through the installation and the lane.
+    if [[ "${RUSTUP_TOOLCHAIN:-}" == stable && (-e rust-toolchain.toml || -e rust-toolchain) ]]; then
+        # The commit names its Rust, and the variable would outrank that file.
+        unset RUSTUP_TOOLCHAIN
+        rustup toolchain install --no-self-update >&2 || fail "could not install the Rust that the commit names"
+        rustc --version >&2
+    elif [[ "${RUSTUP_TOOLCHAIN:-}" == stable ]]; then
         if ! rustup update stable --no-self-update >&2; then
             printf 'den-build: warning: could not check for a Rust stable update. Using the installed toolchain.\n' >&2
         fi

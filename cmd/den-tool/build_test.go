@@ -306,9 +306,11 @@ printf '%s\n' "$*" >> "$BUILD_TEST_UPDATE_LOG"
 case "$*" in
     "update stable --no-self-update") exit 1 ;;
     "run stable rustc --version") echo "rustc fixture" ;;
+    "toolchain install --no-self-update") test -z "${RUSTUP_TOOLCHAIN+set}" && grep -q 1.98.7 rust-toolchain.toml ;;
     *) exit 2 ;;
 esac
 `, 0o755)
+	writeBuildTestFile(t, filepath.Join(remoteBin, "rustc"), "#!/usr/bin/env bash\necho rustc of the commit\n", 0o755)
 	helperPIDPath := filepath.Join(base, "compiler-helper.pid")
 	t.Setenv("BUILD_TEST_HELPER_PID", helperPIDPath)
 	t.Cleanup(func() {
@@ -348,6 +350,7 @@ fi
 mkdir -p target
 touch target/cache scratch
 cat version
+if [[ -e rust-toolchain.toml ]]; then echo "toolchain variable: ${RUSTUP_TOOLCHAIN:-none}"; fi
 exit "$(cat status)"
 `, 0o755)
 	writeBuildTestFile(t, filepath.Join(source, "version"), "original\n", 0o644)
@@ -359,6 +362,10 @@ exit "$(cat status)"
 	writeBuildTestFile(t, filepath.Join(source, "status"), "37\n", 0o644)
 	buildTestGit(t, source, "commit", "-qam", "second")
 	second := buildTestGit(t, source, "rev-parse", "HEAD")
+	writeBuildTestFile(t, filepath.Join(source, "rust-toolchain.toml"), "[toolchain]\nchannel = \"1.98.7\"\n", 0o644)
+	buildTestGit(t, source, "add", ".")
+	buildTestGit(t, source, "commit", "-qm", "pinned")
+	pinned := buildTestGit(t, source, "rev-parse", "HEAD")
 	writeBuildTestFile(t, filepath.Join(source, "version"), "dirty source\n", 0o644)
 	buildTestGit(t, source, "add", "version")
 	writeBuildTestFile(t, filepath.Join(source, "uncommitted"), "local changes\n", 0o644)
@@ -430,13 +437,17 @@ exit "$(cat status)"
 		{ref: first, lane: "gpu", status: 2},
 		{ref: first, lane: "verify", output: "cold\noriginal\n", status: 0},
 		{ref: second, lane: "verify-stable", output: "warm\nnext\n", status: 37},
+		{ref: pinned, lane: "verify-stable", output: "warm\nnext\ntoolchain variable: none\n", status: 37},
 	} {
 		var stdout, stderr bytes.Buffer
 		args := []string{"build", "run", "--config", configPath, "--url", server.URL, "--repo", "sample", "--lane", run.lane, "--ref", run.ref}
 		if code := runCLI(args, &stdout, &stderr); code != run.status || stdout.String() != run.output {
 			t.Fatalf("build %s %s: got %d %q, want %d %q. stderr: %s", run.lane, run.ref, code, stdout.String(), run.status, run.output, stderr.String())
 		}
-		if run.lane == "verify-stable" && (!strings.Contains(stderr.String(), "warning: could not check for a Rust stable update") ||
+		if run.ref == pinned && !strings.Contains(stderr.String(), "rustc of the commit") {
+			t.Fatalf("build did not report the commit's compiler: %s", stderr.String())
+		}
+		if run.ref == second && (!strings.Contains(stderr.String(), "warning: could not check for a Rust stable update") ||
 			!strings.Contains(stderr.String(), "rustc fixture")) {
 			t.Fatalf("build did not report the failed update and installed compiler: %s", stderr.String())
 		}
@@ -446,16 +457,16 @@ exit "$(cat status)"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "update stable --no-self-update\nrun stable rustc --version\n"; string(updateLog) != want {
+	if want := "update stable --no-self-update\nrun stable rustc --version\ntoolchain install --no-self-update\n"; string(updateLog) != want {
 		t.Fatalf("rustup calls = %q, want %q only for the stable lane while the worker is locked", updateLog, want)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(work) != 2 || !reflect.DeepEqual(finished, []string{"completed", "failed"}) {
+	if len(work) != 3 || !reflect.DeepEqual(finished, []string{"completed", "failed", "failed"}) {
 		t.Fatalf("work ledger got %v, checkout states %v", work, finished)
 	}
-	for index, ref := range []string{first, second} {
+	for index, ref := range []string{first, second, pinned} {
 		report := work[index]
 		if report.Host != "worker" || report.Source != buildWorkSource || report.State != "running" ||
 			!strings.Contains(report.Note, ref) || report.ExternalID == "" {
