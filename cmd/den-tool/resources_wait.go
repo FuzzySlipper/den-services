@@ -21,6 +21,10 @@ import (
 // waitingNote marks a queued row on the board as one that needs nobody.
 const waitingNote = "Starts by itself when its turn comes."
 
+// waitingTTLSeconds is how long a place outlives a waiting job that died. The
+// report's own TTL is the running job's and may be shorter than a renewal.
+const waitingTTLSeconds = 180
+
 // turnTiming is how patiently a waiting job watches its machine.
 type turnTiming struct {
 	Look     time.Duration // between two looks at the board
@@ -57,6 +61,7 @@ type turnRow struct {
 
 func (r turnRow) label() string { return fmt.Sprintf("%s: %s (%s)", r.State, r.Title, r.Owner) }
 
+func (r turnRow) active() bool  { return r.State == "queued" || r.State == "running" }
 func (r turnRow) running() bool { return r.State == "running" && !r.Stale }
 func (r turnRow) waiting() bool { return r.State == "queued" && !r.Stale }
 
@@ -92,7 +97,8 @@ func (r turnRow) before(other turnRow) bool {
 // claims; every waiting job applies these rules for itself.
 type machineTurn struct {
 	client *ResourcesClient
-	report resourceWorkReport
+	queued resourceWorkReport // the place
+	job    resourceWorkReport // the same row once it is our turn
 	timing turnTiming
 	stderr io.Writer
 
@@ -118,9 +124,11 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 		_, _ = fmt.Fprintf(stderr, "den-tool resources: %v\n", child.Err)
 		return 127
 	}
-	turn := &machineTurn{client: client, report: report, timing: timing, stderr: stderr, announced: map[string]bool{}}
-	turn.report.State = "queued"
-	turn.report.Note = strings.TrimSpace(waitingNote + " " + report.Note)
+	report.State = "running"
+	queued := report
+	queued.State, queued.TTLSeconds = "queued", waitingTTLSeconds
+	queued.Note = strings.TrimSpace(waitingNote + " " + report.Note)
+	turn := &machineTurn{client: client, queued: queued, job: report, timing: timing, stderr: stderr, announced: map[string]bool{}}
 	booked := time.Now()
 	if err := turn.wait(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -132,15 +140,22 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 		return 1
 	}
 	turn.say("our turn after %s", time.Since(booked).Round(time.Second))
-	report.State = "running"
-	return runReportedCommand(ctx, child, &workReporter{client: client, stderr: stderr, waited: true}, report, nil)
+	return runReportedCommand(ctx, child, &workReporter{client: client, stderr: stderr, id: turn.place.ID}, report, nil)
 }
 
-// wait returns when it is the job's turn. A board that does not answer keeps
-// it waiting: nothing starts unseen on a machine that others are using.
+// wait returns once the board shows our place as the running job. A board that
+// does not answer keeps it waiting: nothing starts unseen on a machine that
+// others are using.
 func (t *machineTurn) wait(ctx context.Context) error {
-	for free := 0; free < 2; {
+	for free := 0; ; {
 		ahead, err := t.look(ctx)
+		if err == nil && len(ahead) == 0 {
+			if free++; free == 2 {
+				if err = t.report(ctx, t.job); err == nil {
+					return nil
+				}
+			}
+		}
 		var refused *ResourcesHTTPError
 		switch {
 		case ctx.Err() != nil:
@@ -151,9 +166,7 @@ func (t *machineTurn) wait(ctx context.Context) error {
 			ahead = []string{fmt.Sprintf("the board, which does not answer (%v)", err)}
 		}
 		pause := t.timing.Confirm
-		if len(ahead) == 0 {
-			free++
-		} else {
+		if len(ahead) > 0 {
 			free, pause = 0, t.timing.Look
 			if waiting := strings.Join(ahead, "; "); waiting != t.said {
 				t.say("waiting for %s", waiting)
@@ -166,22 +179,31 @@ func (t *machineTurn) wait(ctx context.Context) error {
 		case <-time.After(pause):
 		}
 	}
-	return nil
 }
 
 // look renews the place when that is due and returns what is still ahead.
 func (t *machineTurn) look(ctx context.Context) ([]string, error) {
 	if time.Since(t.renewedAt) >= t.timing.Renew {
-		if err := t.renew(ctx); err != nil {
+		if err := t.report(ctx, t.queued); err != nil {
 			return nil, err
 		}
 	}
 	var ledger struct {
 		Work []turnRow `json:"work"`
 	}
-	route := fmt.Sprintf("%s?host=%s&limit=%d", resourcesPath("work"), url.QueryEscape(t.report.Host), turnFinishedRows)
+	route := fmt.Sprintf("%s?host=%s&limit=%d", resourcesPath("work"), url.QueryEscape(t.queued.Host), turnFinishedRows)
 	if err := t.get(ctx, route, &ledger); err != nil {
 		return nil, err
+	}
+	for _, row := range ledger.Work {
+		switch {
+		case row.ID != t.place.ID:
+		case !row.active():
+			return nil, errPlaceEnded
+		case row.Stale:
+			t.renewedAt = time.Time{}
+			return []string{"our own place, which expired and is renewed"}, nil
+		}
 	}
 	now := time.Now().Add(t.clockSkew)
 	ahead := t.ahead(ledger.Work, now)
@@ -196,9 +218,11 @@ func (t *machineTurn) look(ctx context.Context) ([]string, error) {
 	return []string{"a build that is not on the board: " + compiler}, nil
 }
 
-// renew books the place, or keeps it: the report's external ID names one row.
-func (t *machineTurn) renew(ctx context.Context) error {
-	body, err := postJSON(ctx, t.client, resourcesPath("work"), t.report)
+// report books or renews the place, or turns it into the running job: the
+// external ID names one row. The board leaves a finished row as it is, so only
+// its answer says whether the place is still ours.
+func (t *machineTurn) report(ctx context.Context, report resourceWorkReport) error {
+	body, err := postJSON(ctx, t.client, resourcesPath("work"), report)
 	if err != nil {
 		return err
 	}
@@ -206,11 +230,11 @@ func (t *machineTurn) renew(ctx context.Context) error {
 	if err := json.Unmarshal(body, &place); err != nil {
 		return fmt.Errorf("decode our place: %w", err)
 	}
-	if place.State != "queued" {
+	if place.State != report.State {
 		return errPlaceEnded
 	}
 	if place.ID != t.place.ID {
-		t.say("place %s on %s", place.ID, t.report.Host)
+		t.say("place %s on %s", place.ID, report.Host)
 	}
 	t.place, t.renewedAt = place, time.Now()
 	t.clockSkew = place.UpdatedAt.Sub(t.renewedAt)
@@ -270,7 +294,7 @@ func (t *machineTurn) compiler(ctx context.Context) (string, error) {
 		return "", err
 	}
 	for _, host := range state.Hosts {
-		if host.ID != t.report.Host || host.Stale || host.Telemetry == nil {
+		if host.ID != t.queued.Host || host.Stale || host.Telemetry == nil {
 			continue
 		}
 		for _, process := range host.Telemetry.Processes {
@@ -308,7 +332,7 @@ func (t *machineTurn) get(ctx context.Context, route string, into any) error {
 // leave gives the place up, so that nobody waits for it to expire. It names
 // the row by its external ID: the answer to the booking may still be under way.
 func (t *machineTurn) leave(ctx context.Context) {
-	report := t.report
+	report := t.queued
 	report.State, report.Note = "cancelled", "Cancelled before its turn."
 	if _, err := postJSON(ctx, t.client, resourcesPath("work"), report); err != nil {
 		_, _ = fmt.Fprintf(t.stderr, "resource-board: check-out could not be saved (%v); the place expires by itself\n", err)

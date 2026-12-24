@@ -29,6 +29,7 @@ type ledgerRow struct {
 	Owner      string     `json:"owner"`
 	Note       string     `json:"note"`
 	Stale      bool       `json:"stale"`
+	TTLSeconds float64    `json:"ttl_seconds"`
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
@@ -55,6 +56,8 @@ type fakeLedger struct {
 	rows      []*ledgerRow
 	processes []string
 	failing   bool
+	looks     int                   // how often a job found nothing ahead and looked at the machine
+	onRunning func(*ledgerRow) bool // called before a row turns to running; false fails the request
 }
 
 func newFakeLedger(t *testing.T) (*fakeLedger, *ResourcesClient) {
@@ -82,11 +85,13 @@ func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rows := []*ledgerRow{}
 		for _, row := range l.rows {
 			if row.Host == r.URL.Query().Get("host") {
+				row.Stale = row.Stale || !row.ExpiresAt.IsZero() && time.Now().After(row.ExpiresAt)
 				rows = append(rows, row)
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"work": rows})
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/resources/state":
+		l.looks++
 		processes := []map[string]string{}
 		for _, command := range l.processes {
 			processes = append(processes, map[string]string{"command": command})
@@ -105,6 +110,10 @@ func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				row = known
 			}
 		}
+		if row != nil && row.State == "queued" && report.State == "running" && l.onRunning != nil && !l.onRunning(row) {
+			http.Error(w, "restarting", http.StatusBadGateway)
+			return
+		}
 		if row == nil {
 			row = &report
 			row.ID, row.CreatedAt = fmt.Sprintf("w%d", len(l.rows)+1), time.Now()
@@ -118,7 +127,11 @@ func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !one || report.Note != "" {
 				row.Note = report.Note
 			}
-			row.UpdatedAt = time.Now()
+			if !one {
+				row.TTLSeconds = report.TTLSeconds
+			}
+			row.UpdatedAt, row.Stale = time.Now(), false
+			row.ExpiresAt = row.UpdatedAt.Add(time.Duration(row.TTLSeconds * float64(time.Second)))
 			row.history = append(row.history, row.State+": "+row.Note)
 		}
 		_ = json.NewEncoder(w).Encode(row)
@@ -186,12 +199,17 @@ func (b *lockedBuffer) String() string {
 
 func startWaiting(t *testing.T, client *ResourcesClient, title string, script string) *waitingJob {
 	t.Helper()
+	return startWaitingWith(t, client, title, script, 180, quickTiming())
+}
+
+func startWaitingWith(t *testing.T, client *ResourcesClient, title string, script string, ttlSeconds float64, timing turnTiming) *waitingJob {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	job := &waitingJob{done: make(chan int, 1), cancel: cancel, stderr: &lockedBuffer{}}
-	report := resourceWorkReport{Host: "box", Title: title, Owner: "me", Resources: []string{}, State: "running", TTLSeconds: 180, Source: "command", ExternalID: title, Note: "About a minute."}
+	report := resourceWorkReport{Host: "box", Title: title, Owner: "me", Resources: []string{}, State: "running", TTLSeconds: ttlSeconds, Source: "command", ExternalID: title, Note: "About a minute."}
 	go func() {
-		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, quickTiming(), job.stderr)
+		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, timing, job.stderr)
 	}()
 	return job
 }
@@ -363,6 +381,97 @@ func TestResourcesRunWaitStopsWhenItsPlaceIsCheckedOut(t *testing.T) {
 	eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
 	ledger.change(func(l *fakeLedger) { l.rows[1].enter("cancelled", time.Now()) })
 	if code := job.exitCode(t); code != 1 || !strings.Contains(job.stderr.String(), "checked out on the board") {
+		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+// The board's answer decides whether the command starts, up to the last moment.
+func TestResourcesRunWaitStartsOnlyWhatTheBoardShowsRunning(t *testing.T) {
+	timing := quickTiming()
+	timing.Confirm, timing.Renew = 300*time.Millisecond, time.Hour
+	started := func(marker string) bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}
+	t.Run("checked out between the two looks", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		marker := filepath.Join(t.TempDir(), "started")
+		job := startWaitingWith(t, client, "job", "touch "+marker, 180, timing)
+		eventually(t, "the first free look", func() bool {
+			ledger.mu.Lock()
+			defer ledger.mu.Unlock()
+			return ledger.looks == 1
+		})
+		ledger.change(func(l *fakeLedger) { l.rows[0].enter("cancelled", time.Now()) })
+		if code := job.exitCode(t); code != 1 || started(marker) || ledger.state("job") != "cancelled" {
+			t.Fatalf("exit code = %d, started %v, row %s\n%s", code, started(marker), ledger.state("job"), job.stderr)
+		}
+	})
+	t.Run("checked out after the second look", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		ledger.onRunning = func(row *ledgerRow) bool { row.enter("cancelled", time.Now()); return true }
+		marker := filepath.Join(t.TempDir(), "started")
+		job := startWaiting(t, client, "job", "touch "+marker)
+		if code := job.exitCode(t); code != 1 || started(marker) || ledger.state("job") != "cancelled" {
+			t.Fatalf("exit code = %d, started %v, row %s\n%s", code, started(marker), ledger.state("job"), job.stderr)
+		}
+	})
+	t.Run("the board fails at the start", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		marker := filepath.Join(t.TempDir(), "started")
+		attempts := 0
+		ledger.onRunning = func(*ledgerRow) bool {
+			if started(marker) {
+				t.Error("started before the board showed it running")
+			}
+			attempts++
+			return attempts == 3
+		}
+		job := startWaiting(t, client, "job", "touch "+marker)
+		if code := job.exitCode(t); code != 0 || !started(marker) || attempts != 3 || ledger.state("job") != "completed" {
+			t.Fatalf("exit code = %d, attempts %d, row %s\n%s", code, attempts, ledger.state("job"), job.stderr)
+		}
+	})
+}
+
+// --ttl is the running job's: a short one must not cost the place its turn.
+func TestResourcesRunWaitKeepsItsPlaceWithAShortTTL(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	render := ledger.book("running", "render", 0)
+	timing := quickTiming()
+	timing.Renew = time.Hour
+	first := startWaitingWith(t, client, "first", "echo first >> "+log+"; sleep 0.1", 0.01, timing)
+	eventually(t, "the first is booked", func() bool { return ledger.state("first") == "queued" })
+	second := startWaitingWith(t, client, "second", "echo second >> "+log, 180, timing)
+	eventually(t, "the second is booked", func() bool { return ledger.state("second") == "queued" })
+	time.Sleep(100 * time.Millisecond)
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	if first.exitCode(t) != 0 || second.exitCode(t) != 0 {
+		t.Fatalf("a job failed:\n%s\n%s", first.stderr, second.stderr)
+	}
+	if order, err := os.ReadFile(log); err != nil || string(order) != "first\nsecond\n" {
+		t.Fatalf("order = %q, %v\n%s", order, err, second.stderr)
+	}
+}
+
+// A place that expired all the same, such as while its machine slept, is
+// renewed before it can take a turn.
+func TestResourcesRunWaitRenewsAnExpiredPlace(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	render := ledger.book("running", "render", 0)
+	timing := quickTiming()
+	timing.Renew = time.Hour
+	job := startWaitingWith(t, client, "job", "true", 180, timing)
+	eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
+	ledger.change(func(l *fakeLedger) { l.rows[1].ExpiresAt = time.Now().Add(-time.Second) })
+	eventually(t, "the place is renewed", func() bool {
+		ledger.mu.Lock()
+		defer ledger.mu.Unlock()
+		return !ledger.rows[1].Stale && ledger.rows[1].ExpiresAt.After(time.Now())
+	})
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	if code := job.exitCode(t); code != 0 {
 		t.Fatalf("exit code = %d\n%s", code, job.stderr)
 	}
 }

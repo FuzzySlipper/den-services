@@ -92,8 +92,7 @@ func runReportedCommand(ctx context.Context, child *exec.Cmd, reporter *workRepo
 type workReporter struct {
 	client  *ResourcesClient
 	stderr  io.Writer
-	waited  bool // the job had its turn, so the other claims are the queue behind it
-	id      string
+	id      string // set from the start when the job's row is already on the board
 	failing bool
 }
 
@@ -117,7 +116,7 @@ func (r *workReporter) checkIn(ctx context.Context, report resourceWorkReport) {
 		Warnings []string `json:"warnings"`
 	}
 	if json.Unmarshal(body, &receipt) == nil {
-		if r.id == "" && !r.failing && !r.waited {
+		if r.id == "" && !r.failing {
 			for _, warning := range receipt.Warnings {
 				_, _ = fmt.Fprintf(r.stderr, "resource-board: %s\n", warning)
 			}

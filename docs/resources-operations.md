@@ -112,8 +112,10 @@ The board starts nothing; each waiting command goes by these rules:
   booked before its own, in two looks three seconds apart.
 - A compiler or linker (`rustc`, `cl`, `link`) in the host's latest sample
   counts as running, so a build that nobody checked in is waited for as well.
+- It starts only once the board shows its row as running. A place checked out
+  before that never starts.
 - It renews its place every 30 seconds. The place of one that was killed expires
-  after `--ttl` (180 seconds).
+  after 180 seconds; `--ttl` counts for the running job only.
 - A place booked some other way (`check-in --state queued`) keeps its turn while
   it is renewed. One without a renewal for 150 seconds is passed over once the
   machine has been free for two minutes. From then on every waiting job passes
