@@ -186,13 +186,16 @@ Use `--config FILE` or `DEN_BUILD_CONFIG_PATH` to select a different file.
 The config maps repositories and headless lanes to their scripts or CI commands,
 required toolchain probes, and minimum free disk space. Engine's `verify` and
 `verify-csharp` lanes select llvmpipe through `VK_DRIVER_FILES` so their Vulkan
-rendering can run alongside ComfyUI on the workers that have it. `shader-matrix`
-validates shaders without creating a device. The `pair` lane builds and
+rendering can run alongside ComfyUI on the workers that have it. llvmpipe traces
+no rays for the Engine, so the `rays` lane runs those tests on the worker's GPU.
+Its `ray-card` probe refuses gpu-lab: Vulkan has no driver for the RTX 5090
+inside WSL. `shader-matrix` validates shaders without creating a device. The `pair` lane builds and
 exercises the SDK/runtime archive on Ubuntu 26.04 LTS and prints its
 worker-local output path. A lane's `os` is either an `/etc/os-release` `ID` (any
 release) or `ID-VERSION_ID`. The pair lane pins `ubuntu-26.04` so published
 pairs keep the LTS glibc baseline, and only den-k8 has both that release and the
-lane's tools. Run GPU, window and performance lanes on their usual hosts.
+lane's tools. Run the Engine's GPU lane, window and performance lanes on their
+usual hosts.
 
 The router tries quiet workers first, then workers with queued work, then
 workers with running work. It uses CPU load to order workers in each group.
