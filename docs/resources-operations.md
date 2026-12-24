@@ -173,7 +173,9 @@ inputs from den-agents, so their toolchain check refuses gpu-lab. server-access
 `lanes` on a host names the only lanes it takes, such as
 `["rusty-engine/verify"]`. The router never connects to it for any other lane, so
 it never receives another repository. A rented machine must have it: it takes
-only public repositories, and never `pair`, whose archives are published.
+only public repositories, and never `pair`, whose archives are published. A
+`pre-push` hook in its `push_from` repository can also keep single commits off
+the worker.
 
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.
 It resets the checkout to the requested commit and removes generated files

@@ -559,6 +559,19 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 		t.Fatalf("a refused lane pushed its repository to the worker: %v", err)
 	}
 
+	hook := filepath.Join(source, ".git", "hooks", "pre-push")
+	writeBuildTestFile(t, hook, "#!/usr/bin/env bash\necho 'not public' >&2\nexit 1\n", 0o755)
+	refusal.Reset()
+	if code := runBuild(t.Context(), job, config, "", false, client, io.Discard, &refusal); code == 0 || !strings.Contains(refusal.String(), "not public") {
+		t.Fatalf("commit refused by the pre-push hook: exit %d, stderr %s", code, refusal.String())
+	}
+	if refs := buildTestGit(t, filepath.Join(config.Hosts[0].SourceRoot, "sample"), "for-each-ref"); refs != "" {
+		t.Fatalf("a refused commit reached the worker: %s", refs)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, run := range []struct{ free, output string }{
 		{free: "100", output: "cold\n"},
 		{free: "20", output: "warm\n"},

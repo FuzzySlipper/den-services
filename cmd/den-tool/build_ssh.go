@@ -38,7 +38,8 @@ func (job buildJob) sourceRepository(host buildHost) string {
 }
 
 // pushSource sends the commit to the worker's source repository, for a worker
-// that has no access to this machine.
+// that has no access to this machine. A pre-push hook in the push_from
+// repository can keep a commit off the worker.
 func (job buildJob) pushSource(ctx context.Context, host buildHost) error {
 	repository := job.sourceRepository(host)
 	create := append(sshArgv(append([]string{"-T"}, host.SSH...)), shellCommand([]string{"git", "init", "-q", "--bare", repository}))
@@ -48,7 +49,7 @@ func (job buildJob) pushSource(ctx context.Context, host buildHost) error {
 	options, destination := host.SSH[:len(host.SSH)-1], host.SSH[len(host.SSH)-1]
 	push := []string{
 		"env", "GIT_SSH_COMMAND=" + shellCommand(sshArgv(options)),
-		"git", "-C", filepath.Join(host.PushFrom, job.repo), "push", "-q", "--no-verify",
+		"git", "-C", filepath.Join(host.PushFrom, job.repo), "push", "-q",
 		destination + ":" + repository, job.ref + ":refs/den-build/" + job.ref,
 	}
 	if _, err := runProbeCommand(ctx, push, nil); err != nil {
