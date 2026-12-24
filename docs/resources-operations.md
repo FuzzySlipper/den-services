@@ -75,11 +75,13 @@ den-tool resources collect --dry-run       # one round, prints the writes instea
 scripts/install-resources-collect.sh       # (re)install config, service and asset-resources
 ```
 
-The Windows probe is copied once, and again whenever it changes:
+The Windows probe is copied to den-win11 and den-oldxps once, and again whenever
+it changes. The account's script policy has to allow it
+(`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`):
 
 ```sh
-ssh den-win11 'New-Item -ItemType Directory -Force -Path C:/Users/agent/.local/share/asset-resources | Out-Null'
-scp cmd/den-tool/resources_probe/probe-windows.ps1 den-win11:C:/Users/agent/.local/share/asset-resources/probe.ps1
+ssh HOST 'New-Item -ItemType Directory -Force -Path C:/Users/agent/.local/share/asset-resources | Out-Null'
+scp cmd/den-tool/resources_probe/probe-windows.ps1 HOST:C:/Users/agent/.local/share/asset-resources/probe.ps1
 ```
 
 Other Linux hosts that run `asset-resources run` get den-tool and the wrapper

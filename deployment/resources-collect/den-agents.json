@@ -156,6 +156,20 @@
       "address": "192.168.1.12"
     },
     {
+      "id": "den-oldxps",
+      "name": "den-oldxps",
+      "role": "Low-end Windows test PC · GTX 1050 and Intel HD 630",
+      "transport": "windows",
+      "ssh": [
+        "den-oldxps"
+      ],
+      "probe_script": "C:/Users/agent/.local/share/asset-resources/probe.ps1",
+      "timeout": 35,
+      "access": "ssh den-oldxps; desktop helper for windows",
+      "note": "Laptop with 4 cores and 16 GB. A program picks a chip with WGPU_ADAPTER_NAME (GTX 1050 or HD Graphics 630).",
+      "address": "192.168.1.27"
+    },
+    {
       "id": "den-nas",
       "name": "den-nas",
       "role": "Shared development stash · storage",
