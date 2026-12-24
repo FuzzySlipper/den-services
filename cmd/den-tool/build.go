@@ -160,6 +160,6 @@ func runBuildOnHost(ctx context.Context, job buildJob, worker buildHost, client 
 		Resources: []string{}, State: "running", TTLSeconds: defaultWorkTTLSeconds, Source: buildWorkSource,
 		ExternalID: runID, Note: fmt.Sprintf("Commit %s. %d jobs.", job.ref, worker.Jobs),
 	}
-	code := runReportedCommand(ctx, child, client, report, stderr, lockBusy)
+	code := runReportedCommand(ctx, child, &workReporter{client: client, stderr: stderr}, report, lockBusy)
 	return code, lockBusy(code)
 }

@@ -29,9 +29,12 @@ Claims are advisory: they warn about overlaps and never grant exclusivity.
                                 confirm lifecycle (maintained, experimental,
                                 retired, unknown) and update its notes
   check-in --purpose P [work flags]
-  run --purpose P [work flags] -- COMMAND [ARGS...]
+  run [--wait] --purpose P [work flags] -- COMMAND [ARGS...]
                                 check in, heartbeat while COMMAND runs, then
-                                record completed/failed/cancelled
+                                record completed/failed/cancelled. With --wait,
+                                queue for the host and start COMMAND by itself
+                                when nothing runs there and no place was booked
+                                before; run it in the background
   report --source S --job-id J --purpose P [work flags] [--state S]
                                 an application's report for its own job
   heartbeat ID [--note N]       renew a check-in
@@ -431,6 +434,7 @@ type resourcesState struct {
 		State string `json:"state"`
 		Title string `json:"title"`
 		Owner string `json:"owner"`
+		Note  string `json:"note"`
 		Stale bool   `json:"stale"`
 	} `json:"work"`
 }
@@ -481,7 +485,7 @@ func printResourcesState(w io.Writer, body []byte, mode string) error {
 			}
 			for _, work := range state.Work {
 				if work.Host == host.ID && (work.State == "queued" || work.State == "running") {
-					_, _ = fmt.Fprintf(w, "  %s%s: %s — %s [%s]\n", staleLabel(work.Stale), work.State, work.Title, work.Owner, work.ID)
+					_, _ = fmt.Fprintf(w, "  %s%s: %s — %s [%s]%s\n", staleLabel(work.Stale), work.State, work.Title, work.Owner, work.ID, queuedNote(work.State, work.Note))
 				}
 			}
 		}
@@ -494,10 +498,19 @@ func printResourcesState(w io.Writer, body []byte, mode string) error {
 		}
 	default:
 		for _, work := range state.Work {
-			_, _ = fmt.Fprintf(w, "%s  %s%-10s %-12s %s (%s)\n", work.ID, staleLabel(work.Stale), work.State, work.Host, work.Title, work.Owner)
+			_, _ = fmt.Fprintf(w, "%s  %s%-10s %-12s %s (%s)%s\n", work.ID, staleLabel(work.Stale), work.State, work.Host, work.Title, work.Owner, queuedNote(work.State, work.Note))
 		}
 	}
 	return nil
+}
+
+// queuedNote shows what a waiting row says about itself, such as whether it
+// starts by itself.
+func queuedNote(state string, note string) string {
+	if state != "queued" || note == "" {
+		return ""
+	}
+	return " — " + note
 }
 
 func gib(value *float64) string {

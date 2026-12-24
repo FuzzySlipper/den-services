@@ -1,0 +1,425 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// ledgerRow is a work row of the fake ledger, in the service's JSON shape.
+type ledgerRow struct {
+	ID         string     `json:"id"`
+	Host       string     `json:"host"`
+	ExternalID string     `json:"external_id"`
+	State      string     `json:"state"`
+	Title      string     `json:"title"`
+	Owner      string     `json:"owner"`
+	Note       string     `json:"note"`
+	Stale      bool       `json:"stale"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	EndedAt    *time.Time `json:"ended_at"`
+
+	history []string
+}
+
+func (r *ledgerRow) enter(state string, at time.Time) {
+	r.State = state
+	if state == "running" && r.StartedAt == nil {
+		r.StartedAt = &at
+	}
+	if state != "queued" && state != "running" && r.EndedAt == nil {
+		r.EndedAt = &at
+	}
+}
+
+// fakeLedger keeps rows as the Resources service does: a repeated external ID
+// updates its row, and finished rows stay finished.
+type fakeLedger struct {
+	mu        sync.Mutex
+	rows      []*ledgerRow
+	processes []string
+	failing   bool
+}
+
+func newFakeLedger(t *testing.T) (*fakeLedger, *ResourcesClient) {
+	t.Helper()
+	ledger := &fakeLedger{}
+	server := httptest.NewServer(ledger)
+	t.Cleanup(server.Close)
+	client, err := NewResourcesClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ledger, client
+}
+
+func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.failing {
+		http.Error(w, "restarting", http.StatusBadGateway)
+		return
+	}
+	id, one := strings.CutPrefix(r.URL.Path, "/v1/resources/work/")
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/resources/work":
+		rows := []*ledgerRow{}
+		for _, row := range l.rows {
+			if row.Host == r.URL.Query().Get("host") {
+				rows = append(rows, row)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"work": rows})
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/resources/state":
+		processes := []map[string]string{}
+		for _, command := range l.processes {
+			processes = append(processes, map[string]string{"command": command})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"hosts": []any{map[string]any{"id": "box", "telemetry": map[string]any{"processes": processes}}}})
+	case r.Method == http.MethodPost:
+		var report ledgerRow
+		_ = json.NewDecoder(r.Body).Decode(&report)
+		if !one && report.Host != "box" {
+			http.Error(w, `{"error":{"code":"host_not_found","message":"host not found"}}`, http.StatusNotFound)
+			return
+		}
+		var row *ledgerRow
+		for _, known := range l.rows {
+			if (one && known.ID == id) || (!one && known.ExternalID == report.ExternalID) {
+				row = known
+			}
+		}
+		if row == nil {
+			row = &report
+			row.ID, row.CreatedAt = fmt.Sprintf("w%d", len(l.rows)+1), time.Now()
+			row.enter(row.State, row.CreatedAt)
+			l.rows = append(l.rows, row)
+		}
+		if row.State == "queued" || row.State == "running" {
+			if report.State != "" {
+				row.enter(report.State, time.Now())
+			}
+			if !one || report.Note != "" {
+				row.Note = report.Note
+			}
+			row.UpdatedAt = time.Now()
+			row.history = append(row.history, row.State+": "+row.Note)
+		}
+		_ = json.NewEncoder(w).Encode(row)
+	}
+}
+
+func (l *fakeLedger) change(change func(l *fakeLedger)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	change(l)
+}
+
+// book adds a row that no den-tool holds, booked and last renewed some time ago.
+func (l *fakeLedger) book(state string, title string, ago time.Duration) *ledgerRow {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	at := time.Now().Add(-ago)
+	row := &ledgerRow{ID: fmt.Sprintf("w%d", len(l.rows)+1), Host: "box", ExternalID: title, Title: title, Owner: "someone", CreatedAt: at, UpdatedAt: at}
+	row.enter(state, at)
+	l.rows = append(l.rows, row)
+	return row
+}
+
+func (l *fakeLedger) state(title string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, row := range l.rows {
+		if row.Title == title {
+			return row.State
+		}
+	}
+	return ""
+}
+
+func quickTiming() turnTiming {
+	return turnTiming{
+		Look: 10 * time.Millisecond, Confirm: 5 * time.Millisecond, Renew: 20 * time.Millisecond,
+		PassOver: 150 * time.Millisecond, Silent: 5 * time.Second,
+	}
+}
+
+// waitingJob is a "resources run --wait" under way.
+type waitingJob struct {
+	done   chan int
+	cancel context.CancelFunc
+	stderr *lockedBuffer
+}
+
+type lockedBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buffer.String()
+}
+
+func startWaiting(t *testing.T, client *ResourcesClient, title string, script string) *waitingJob {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	job := &waitingJob{done: make(chan int, 1), cancel: cancel, stderr: &lockedBuffer{}}
+	report := resourceWorkReport{Host: "box", Title: title, Owner: "me", Resources: []string{}, State: "running", TTLSeconds: 180, Source: "command", ExternalID: title, Note: "About a minute."}
+	go func() {
+		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, quickTiming(), job.stderr)
+	}()
+	return job
+}
+
+func (j *waitingJob) exitCode(t *testing.T) int {
+	t.Helper()
+	select {
+	case code := <-j.done:
+		return code
+	case <-time.After(time.Minute):
+		t.Fatalf("still waiting:\n%s", j.stderr)
+		return 0
+	}
+}
+
+func eventually(t *testing.T, what string, holds func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); !holds(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never happened: %s", what)
+		}
+	}
+}
+
+func TestResourcesRunWaitKeepsTheOrderBooked(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	other := ledger.book("running", "someone's render", 0)
+	jobs := []*waitingJob{}
+	for _, title := range []string{"first", "second", "third"} {
+		jobs = append(jobs, startWaiting(t, client, title, fmt.Sprintf("echo %s starts >> %s; sleep 0.1; echo %s ends >> %s", title, log, title, log)))
+		eventually(t, title+" is booked", func() bool { return ledger.state(title) == "queued" })
+	}
+	eventually(t, "the third names who is ahead", func() bool {
+		return strings.Contains(jobs[2].stderr.String(), "waiting for running: someone's render (someone); queued: first (me); queued: second (me)")
+	})
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a job started beside a running one: %v", err)
+	}
+	ledger.change(func(*fakeLedger) { other.enter("completed", time.Now()) })
+	for _, job := range jobs {
+		if code := job.exitCode(t); code != 0 {
+			t.Fatalf("exit code = %d\n%s", code, job.stderr)
+		}
+	}
+	order, err := os.ReadFile(log)
+	if want := "first starts\nfirst ends\nsecond starts\nsecond ends\nthird starts\nthird ends\n"; err != nil || string(order) != want {
+		t.Fatalf("order = %q, %v", order, err)
+	}
+	if len(ledger.rows) != 4 {
+		t.Fatalf("a job took more than one row: %+v", ledger.rows)
+	}
+	history := ledger.rows[1].history
+	if history[0] != "queued: "+waitingNote+" About a minute." || history[len(history)-1] != "completed: Command exited with status 0. About a minute." {
+		t.Fatalf("history = %q", history)
+	}
+}
+
+func TestResourcesRunWaitPassesOverPlacesNobodyStarts(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	expired := ledger.book("queued", "killed, expired", time.Hour)
+	ledger.change(func(*fakeLedger) { expired.Stale = true })
+	silent := ledger.book("queued", "booked for the day", time.Hour)
+	render := ledger.book("running", "render", 0)
+	alive := ledger.book("queued", "alive", 0)
+	job := startWaiting(t, client, "job", "true")
+	eventually(t, "it waits for the live ones", func() bool {
+		return strings.Contains(job.stderr.String(), "waiting for running: render (someone); queued: booked for the day (someone); queued: alive (someone)")
+	})
+	time.Sleep(2 * quickTiming().PassOver)
+	if strings.Contains(job.stderr.String(), "passing over") {
+		t.Fatalf("a place lost its turn while the machine was busy:\n%s", job.stderr)
+	}
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	eventually(t, "the silent place is passed over", func() bool { return strings.Contains(job.stderr.String(), "passing over queued: booked for the day") })
+	time.Sleep(2 * quickTiming().PassOver)
+	if state := ledger.state("job"); state != "queued" {
+		t.Fatalf("job is %s with a live place before it", state)
+	}
+	// Its holder comes back and takes its turn after all.
+	ledger.change(func(*fakeLedger) { silent.UpdatedAt = time.Now(); alive.enter("completed", time.Now()) })
+	time.Sleep(2 * quickTiming().PassOver)
+	if state := ledger.state("job"); state != "queued" {
+		t.Fatalf("job is %s with a renewed place before it", state)
+	}
+	ledger.change(func(*fakeLedger) { silent.enter("cancelled", time.Now()) })
+	if code := job.exitCode(t); code != 0 || strings.Contains(job.stderr.String(), "expired") {
+		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+// Every waiting job judges for itself, but an abandoned place must not keep the
+// machine idle once for each of them.
+func TestMachineTurnGoesByTheLedgerForAbandonedPlaces(t *testing.T) {
+	now := time.Now()
+	at := func(ago time.Duration) *time.Time { value := now.Add(-ago); return &value }
+	abandoned := turnRow{ID: "a", State: "queued", Title: "abandoned", CreatedAt: *at(time.Hour), UpdatedAt: *at(time.Hour)}
+	ended := func(created, started time.Duration) turnRow {
+		return turnRow{ID: "b", State: "completed", CreatedAt: *at(created), StartedAt: at(started), UpdatedAt: *at(time.Second), EndedAt: at(time.Second)}
+	}
+	for name, test := range map[string]struct {
+		other turnRow
+		waits bool
+	}{
+		"free for longer than the grace":                     {turnRow{ID: "b", State: "completed", CreatedAt: *at(20 * time.Minute), StartedAt: at(20 * time.Minute), EndedAt: at(3 * time.Minute)}, false},
+		"just fallen idle":                                   {ended(2*time.Hour, 2*time.Hour), true},
+		"a job behind it waited and has started":             {ended(10*time.Minute, 5*time.Minute), false},
+		"a job behind it started without waiting":            {ended(5*time.Minute, 5*time.Minute), true},
+		"a job before it waited and has started":             {ended(2*time.Hour, 5*time.Minute), true},
+		"a job behind it that started before it was renewed": {ended(59*time.Minute, 58*time.Minute), true},
+		"a lost job counts until it expired":                 {turnRow{ID: "b", State: "running", Stale: true, CreatedAt: *at(2 * time.Hour), StartedAt: at(2 * time.Hour), ExpiresAt: *at(time.Minute)}, true},
+	} {
+		place := abandoned
+		if strings.Contains(name, "renewed") {
+			place.UpdatedAt = *at(3 * time.Minute)
+		}
+		turn := &machineTurn{timing: defaultTurnTiming(), stderr: io.Discard, announced: map[string]bool{}, place: turnRow{ID: "me", CreatedAt: now}}
+		if waits := len(turn.ahead([]turnRow{test.other, place}, now)) > 0; waits != test.waits {
+			t.Errorf("%s: waits = %v, want %v", name, waits, test.waits)
+		}
+	}
+}
+
+func TestResourcesRunWaitPassesOnTheExitStatus(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	if code := startWaiting(t, client, "job", "exit 7").exitCode(t); code != 7 || ledger.state("job") != "failed" {
+		t.Fatalf("exit code = %d, row %s", code, ledger.state("job"))
+	}
+	var stderr bytes.Buffer
+	args := []string{"--wait", "--host", "box", "--purpose", "missing", "--", "no-such-command"}
+	if code := runResourcesRun(args, client, &stderr); code != 127 || ledger.state("missing") != "" {
+		t.Fatalf("a command that does not exist queued: code %d, row %q", code, ledger.state("missing"))
+	}
+	if code := runResourcesRun([]string{"--wait", "--host", "elsewhere", "--purpose", "p", "--", "true"}, client, &stderr); code != 1 || !strings.Contains(stderr.String(), "host not found") {
+		t.Fatalf("code = %d\n%s", code, &stderr)
+	}
+}
+
+func TestResourcesRunWaitWaitsForABuildThatIsNotOnTheBoard(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	ledger.processes = []string{`"C:\Program Files\MSVC\link.exe" /OUT:x.dll`}
+	job := startWaiting(t, client, "job", "true")
+	eventually(t, "it waits for the linker", func() bool { return strings.Contains(job.stderr.String(), "not on the board: link") })
+	ledger.change(func(l *fakeLedger) { l.processes = []string{"bash -c 'rustc x.rs'", "/usr/bin/hyperlink"} })
+	if code := job.exitCode(t); code != 0 {
+		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+func TestResourcesRunWaitOutlastsTheBoard(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	ledger.failing = true
+	job := startWaiting(t, client, "job", "true")
+	eventually(t, "it reports the outage", func() bool { return strings.Contains(job.stderr.String(), "the board, which does not answer") })
+	time.Sleep(50 * time.Millisecond)
+	if strings.Contains(job.stderr.String(), "our turn") {
+		t.Fatalf("started without the board:\n%s", job.stderr)
+	}
+	ledger.change(func(l *fakeLedger) { l.failing = false })
+	if code := job.exitCode(t); code != 0 {
+		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+func TestResourcesRunWaitStopsWhenItsPlaceIsCheckedOut(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	ledger.book("running", "render", 0)
+	job := startWaiting(t, client, "job", "true")
+	eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
+	ledger.change(func(l *fakeLedger) { l.rows[1].enter("cancelled", time.Now()) })
+	if code := job.exitCode(t); code != 1 || !strings.Contains(job.stderr.String(), "checked out on the board") {
+		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+// TestResourcesRunWaitCancels stops den-tool itself, before and after its turn.
+func TestResourcesRunWaitCancels(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "den-tool")
+	if output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build den-tool: %v\n%s", err, output)
+	}
+	ledger, client := newFakeLedger(t)
+	render := ledger.book("running", "render", 0)
+	start := func(title string) (*exec.Cmd, chan error) {
+		command := exec.Command(binary, "resources", "--url", client.baseURL, "run", "--wait", "--host", "box", "--purpose", title, "--", "sh", "-c", "sleep 60 & wait")
+		command.Stderr = io.Discard
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = command.Process.Kill() })
+		done := make(chan error, 1)
+		go func() { done <- command.Wait() }()
+		return command, done
+	}
+	stop := func(title string, command *exec.Cmd, done chan error, want int) {
+		if err := command.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Fatalf("%s kept going after SIGTERM", title)
+		}
+		if code := command.ProcessState.ExitCode(); code != want || ledger.state(title) != "cancelled" {
+			t.Fatalf("%s: exit code %d, want %d; row %s", title, code, want, ledger.state(title))
+		}
+	}
+	waiting, done := start("waiting")
+	eventually(t, "the waiting job is booked", func() bool { return ledger.state("waiting") == "queued" })
+	stop("waiting", waiting, done, 130)
+
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	running, done := start("running")
+	eventually(t, "the job runs", func() bool { return ledger.state("running") == "running" })
+	time.Sleep(200 * time.Millisecond)
+	stop("running", running, done, 128+int(syscall.SIGTERM))
+}
+
+func TestProgramName(t *testing.T) {
+	for commandLine, want := range map[string]string{
+		`"C:\Program Files\MSVC\bin\cl.exe" /c x.cpp`: "cl",
+		`C:\Users\agent\.cargo\bin\rustc.exe --crate`: "rustc",
+		"/home/agent/.rustup/bin/rustc --edition":     "rustc",
+		"bash -c 'rustc x.rs'":                        "bash",
+		"":                                            ".",
+	} {
+		if got := programName(commandLine); got != want {
+			t.Errorf("programName(%q) = %q, want %q", commandLine, got, want)
+		}
+	}
+}

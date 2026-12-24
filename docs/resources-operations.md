@@ -14,7 +14,7 @@ The API is in [resources-api-contract.md](resources-api-contract.md).
 | What | Where |
 |---|---|
 | Page | `http://192.168.1.5:18080/resources` (den-web, top-level **Resources**) |
-| CLI | `den-tool resources status`, `… resources [ID]`, `… work`, `… run`. `asset-resources` is a wrapper for it |
+| CLI | `den-tool resources status`, `… resources [ID]`, `… work`, `… run [--wait]`. `asset-resources` is a wrapper for it |
 | API from the LAN | `http://192.168.1.5:18080/api/v1/resources/state` |
 | Service | `den-go@resources.service` on CT106, `127.0.0.1:8103` |
 | Store | `/data/services/resources/data/resources.sqlite3` on CT106 |
@@ -90,6 +90,56 @@ scripts/install-resources-cli.sh den-nimo den-m5 "-F $HOME/server-access/gpu-lab
 ```
 
 Rerun that after a den-tool release that changes `resources`.
+
+## Queue for a machine
+
+One job at a time belongs on a machine that takes timings, such as den-m5 or
+den-win11. To wait for it:
+
+```sh
+den-tool resources run --wait --host den-m5 --owner my-session --project rusty-engine \
+  --purpose "GPU timing: the page's figures, about 6 minutes" -- ssh den-m5 ./page.sh
+```
+
+Run it in the background. It books a place, starts the command by itself when
+its turn comes, and exits with the command's own status. Its output names what
+it waits for. On the board its row is `queued` with the note "Starts by itself
+when its turn comes", and the same row then becomes the running job.
+
+The board starts nothing; each waiting command goes by these rules:
+
+- It starts when the board shows nothing running on the host and no place
+  booked before its own, in two looks three seconds apart.
+- A compiler or linker (`rustc`, `cl`, `link`) in the host's latest sample
+  counts as running, so a build that nobody checked in is waited for as well.
+- It renews its place every 30 seconds. The place of one that was killed expires
+  after `--ttl` (180 seconds).
+- A place booked some other way (`check-in --state queued`) keeps its turn while
+  it is renewed. One without a renewal for 150 seconds is passed over once the
+  machine has been free for two minutes. From then on every waiting job passes
+  it over at once, until its holder renews it.
+- While the board does not answer, it keeps waiting and starts nothing.
+
+To cancel, stop the command (Ctrl+C or SIGTERM: exit 130 while it waits) or
+check its place out on the board. Claims stay advisory: a plain
+`resources run` starts at once, whoever is waiting.
+
+### GitHub's jobs on den-win11
+
+The GitHub runner on den-win11 checks each job in when it starts and out when it
+ends, with two hooks from `deployment/ci-runner/`. They live in `C:\ci\board`,
+and `C:\ci\runner\.env` names them:
+
+```
+ACTIONS_RUNNER_HOOK_JOB_STARTED=C:\ci\board\job-started.ps1
+ACTIONS_RUNNER_HOOK_JOB_COMPLETED=C:\ci\board\job-completed.ps1
+```
+
+A board that does not answer costs a job at most five seconds. A missing script
+fails every job, so remove the lines from `.env` before the files. The runner
+reads `.env` when its service starts; restart it only while no `Runner.Worker`
+process runs. If the machine stops in the middle of a job, its row stays for up
+to 90 minutes: check it out on the board.
 
 ## Route a headless build
 

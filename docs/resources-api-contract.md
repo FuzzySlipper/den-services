@@ -9,7 +9,8 @@ the asset-pipeline Resource Board (task 10487). It keeps:
   with their sharing notes and lifecycle;
 - **work ledger:** advisory check-ins and job reports.
 
-Claims are advisory. The service does not schedule work or poll hosts. It can
+Claims are advisory. The service does not schedule work or poll hosts:
+`den-tool resources run --wait` queues by reading the ledger. The service can
 forward an explicit request to unload a named Lemonade model; recorded app
 observations are never replayed as commands. `den-tool resources collect` on
 den-agents probes the hosts and pushes what it finds (see [resources-operations.md](resources-operations.md)).

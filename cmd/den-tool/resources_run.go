@@ -17,9 +17,10 @@ import (
 // runResourcesRun is "den-tool resources run": check in, heartbeat while the
 // command runs, then check out with completed, failed or cancelled. The
 // command's output and exit status pass through unchanged, and reporting
-// problems only warn: the work always runs.
+// problems only warn: the work always runs. With --wait the command first
+// waits for its turn on the machine (runResourcesWaiting).
 func runResourcesRun(args []string, client *ResourcesClient, stderr io.Writer) int {
-	flags, err := parseResourcesFlags(args, workFlagNames, nil)
+	flags, err := parseResourcesFlags(args, workFlagNames, map[string]bool{"wait": true})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "den-tool resources: %v\n", err)
 		return 2
@@ -35,21 +36,31 @@ func runResourcesRun(args []string, client *ResourcesClient, stderr io.Writer) i
 		return 2
 	}
 	report.Source, report.ExternalID = "command", randomID()
+	if flags.has("wait") {
+		if flags.has("state") {
+			_, _ = fmt.Fprintln(stderr, "den-tool resources: --wait books a queued place itself; leave out --state")
+			return 2
+		}
+		ctx, stop := cancelOnSignals()
+		defer stop()
+		return runResourcesWaiting(ctx, command, client, report, defaultTurnTiming(), stderr)
+	}
 	child := exec.Command(command[0], command[1:]...)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return runReportedCommand(context.Background(), child, client, report, stderr, nil)
+	return runReportedCommand(context.Background(), child, &workReporter{client: client, stderr: stderr}, report, nil)
 }
 
-func runReportedCommand(ctx context.Context, child *exec.Cmd, client *ResourcesClient, report resourceWorkReport, stderr io.Writer, cancelled func(int) bool) int {
+func runReportedCommand(ctx context.Context, child *exec.Cmd, reporter *workReporter, report resourceWorkReport, cancelled func(int) bool) int {
 	interval := min(30*time.Second, time.Duration(report.TTLSeconds/3*float64(time.Second)))
 	interval = max(interval, time.Second)
-	reporter := &workReporter{client: client, stderr: stderr}
 	// The report's external ID lets a retry find the same row after an
 	// uncertain response.
 	reporter.checkIn(ctx, report)
-	exitCode, runErr := runForwardingSignals(child, interval, func(time.Time) { reporter.checkIn(ctx, report) })
+	// A command that is winding down after a cancel still uses the machine.
+	heartbeat := context.WithoutCancel(ctx)
+	exitCode, runErr := runForwardingSignals(child, interval, func(time.Time) { reporter.checkIn(heartbeat, report) })
 	if runErr != nil {
-		_, _ = fmt.Fprintf(stderr, "den-tool resources: %v\n", runErr)
+		_, _ = fmt.Fprintf(reporter.stderr, "den-tool resources: %v\n", runErr)
 	}
 	state := "failed"
 	switch {
@@ -69,8 +80,8 @@ func runReportedCommand(ctx context.Context, child *exec.Cmd, client *ResourcesC
 	}
 	if reporter.id != "" {
 		note := fmt.Sprintf("Command exited with status %d. %s", exitCode, report.Note)
-		if _, err := postJSON(context.WithoutCancel(ctx), client, resourcesPath("work", reporter.id), map[string]any{"state": state, "note": strings.TrimSpace(note)}); err != nil {
-			_, _ = fmt.Fprintf(stderr, "resource-board: check-out could not be saved (%v); the check-in will become stale\n", err)
+		if _, err := postJSON(context.WithoutCancel(ctx), reporter.client, resourcesPath("work", reporter.id), map[string]any{"state": state, "note": strings.TrimSpace(note)}); err != nil {
+			_, _ = fmt.Fprintf(reporter.stderr, "resource-board: check-out could not be saved (%v); the check-in will become stale\n", err)
 		}
 	}
 	return exitCode
@@ -81,6 +92,7 @@ func runReportedCommand(ctx context.Context, child *exec.Cmd, client *ResourcesC
 type workReporter struct {
 	client  *ResourcesClient
 	stderr  io.Writer
+	waited  bool // the job had its turn, so the other claims are the queue behind it
 	id      string
 	failing bool
 }
@@ -105,7 +117,7 @@ func (r *workReporter) checkIn(ctx context.Context, report resourceWorkReport) {
 		Warnings []string `json:"warnings"`
 	}
 	if json.Unmarshal(body, &receipt) == nil {
-		if r.id == "" && !r.failing {
+		if r.id == "" && !r.failing && !r.waited {
 			for _, warning := range receipt.Warnings {
 				_, _ = fmt.Fprintf(r.stderr, "resource-board: %s\n", warning)
 			}
