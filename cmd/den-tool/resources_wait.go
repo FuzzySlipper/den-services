@@ -26,8 +26,8 @@ const waitingNote = "Starts by itself when its turn comes."
 const waitingTTLSeconds = 180
 
 // A job that may start out of turn says so in its external ID, so that nobody
-// takes the places it goes before for abandoned. The row that keeps the next
-// turn for it has the same ID with a suffix.
+// takes the places it goes before for abandoned. A row that keeps the next turn
+// has the suffix as well.
 const (
 	outOfTurnPrefix = "out-of-turn-"
 	holdSuffix      = "-keeps-next-turn"
@@ -119,7 +119,7 @@ type machineTurn struct {
 	// hold keeps the next turn for a job that goes before places booked
 	// earlier. It is a row of its own that counts as running, which every
 	// waiting job respects, whatever version it runs; the job's own row keeps
-	// its true start.
+	// its true start. Each hold is a new row, for a finished one stays finished.
 	hold    resourceWorkReport
 	options turnOptions
 	timing  turnTiming
@@ -158,7 +158,7 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 	queued.State, queued.TTLSeconds = "queued", waitingTTLSeconds
 	queued.Note = strings.TrimSpace(waitingNote + " " + report.Note)
 	hold := report
-	hold.TTLSeconds, hold.ExternalID, hold.Resources = waitingTTLSeconds, report.ExternalID+holdSuffix, []string{}
+	hold.TTLSeconds, hold.Resources = waitingTTLSeconds, []string{}
 	hold.Title = "Keeps the next turn for: " + report.Title
 	hold.Note = "Not a job: it starts when what runs now has ended."
 	turn := &machineTurn{
@@ -166,10 +166,10 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 		booked: time.Now(), announced: map[string]bool{},
 	}
 	err := turn.wait(ctx)
-	turn.endHold(context.WithoutCancel(ctx))
+	turn.endHold(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			turn.leave(context.WithoutCancel(ctx))
+			turn.leave(ctx, "Cancelled before its turn.")
 			_, _ = fmt.Fprintln(stderr, "den-tool resources: cancelled before starting the command")
 			return 130
 		}
@@ -194,7 +194,8 @@ func (t *machineTurn) wait(ctx context.Context) error {
 		if err == nil && len(ahead) == 0 {
 			free++
 		}
-		overdue := t.options.MaxWait > 0 && time.Since(t.booked) >= t.options.MaxWait
+		left := t.options.MaxWait - time.Since(t.booked)
+		overdue := t.options.MaxWait > 0 && left <= 0
 		if ctx.Err() == nil && !endsWait(err) && (free == 2 || overdue) {
 			err = t.report(ctx, t.job)
 			if err == nil || overdue && ctx.Err() == nil && !endsWait(err) {
@@ -219,6 +220,9 @@ func (t *machineTurn) wait(ctx context.Context) error {
 				t.say("waiting for %s", waiting)
 				t.said = waiting
 			}
+		}
+		if t.options.MaxWait > 0 {
+			pause = min(pause, left)
 		}
 		select {
 		case <-ctx.Done():
@@ -264,6 +268,11 @@ func (t *machineTurn) look(ctx context.Context) ([]string, error) {
 		}
 	}
 	now := time.Now().Add(t.clockSkew)
+	kept := func(row turnRow) bool { return row.ID == t.held.ID && row.active() }
+	if t.held.ID != "" && !slices.ContainsFunc(ledger.Work, kept) {
+		t.say("the next turn was taken from us on the board; waiting in the order booked")
+		t.held, t.holdSent, t.options.Next = turnRow{}, false, false
+	}
 	ahead := t.ahead(ledger.Work, now)
 	if t.options.Next {
 		var err error
@@ -341,20 +350,32 @@ func (t *machineTurn) ahead(rows []turnRow, now time.Time) []string {
 }
 
 // aheadOfNext lists what a job waits for that takes the next turn: the running
-// jobs, and one waiting job when the last turn was its own owner's. From then
-// on it keeps the turn, and looks again for a job that was about to start.
+// jobs, holds from before its own, and one waiting job when the last turn was
+// its owner's. While it owes that turn, neither its hold nor its place may
+// stand before the other job, which goes by the order booked.
 func (t *machineTurn) aheadOfNext(ctx context.Context, rows []turnRow, now time.Time) ([]string, error) {
 	var running []string
+	kept := false
 	for _, row := range rows {
-		if row.running() && row.ID != t.held.ID && (!row.hold() || t.held.ID == "" || row.before(t.held)) {
+		switch {
+		case !row.running():
+		case t.holdSent && row.ExternalID == t.hold.ExternalID:
+			kept = t.held.ID != ""
+		case !row.hold() || t.held.ID == "" || row.before(t.held):
 			running = append(running, row.label())
 		}
 	}
-	if t.held.ID != "" {
-		return running, nil
-	}
 	if owed, ok := t.owedTurn(rows, now); ok {
+		t.endHold(ctx)
+		if t.place.before(owed) {
+			if err := t.bookAgain(ctx); err != nil {
+				return nil, err
+			}
+		}
 		return append(running, "one waiting job, since the last turn was ours too: "+owed.label()), nil
+	}
+	if kept {
+		return running, nil
 	}
 	if err := t.keepNext(ctx); err != nil {
 		return nil, err
@@ -362,50 +383,48 @@ func (t *machineTurn) aheadOfNext(ctx context.Context, rows []turnRow, now time.
 	return append(running, "whatever is starting just now"), nil
 }
 
-// owedTurn finds the first live place that waits while nobody else has had a
-// turn since our owner's last job.
+// owedTurn finds the first live place of someone else when the last job to
+// start on the machine was our owner's. Only one owner at a time can owe a
+// turn, so no two jobs let each other go first.
 func (t *machineTurn) owedTurn(rows []turnRow, now time.Time) (turnRow, bool) {
-	var ours time.Time
-	for _, row := range rows {
-		if row.Owner != t.queued.Owner || row.hold() {
-			continue
-		}
-		if row.running() {
-			ours = now
-		} else if left := row.busyUntil(); left.After(ours) {
-			ours = left
-		}
-	}
-	if ours.IsZero() {
-		return turnRow{}, false
-	}
-	var first turnRow
+	var last, first turnRow
 	for _, row := range rows {
 		switch {
-		case row.Owner == t.queued.Owner || row.hold():
-		case row.StartedAt != nil && row.StartedAt.After(ours):
-			return turnRow{}, false
-		case row.waiting() && now.Sub(row.UpdatedAt) < t.timing.Silent && (first.ID == "" || row.before(first)):
-			first = row
+		case row.hold():
+		case row.StartedAt != nil:
+			if last.StartedAt == nil || row.StartedAt.After(*last.StartedAt) || row.StartedAt.Equal(*last.StartedAt) && row.ID > last.ID {
+				last = row
+			}
+		case row.Owner != t.queued.Owner && row.waiting() && now.Sub(row.UpdatedAt) < t.timing.Silent:
+			if first.ID == "" || row.before(first) {
+				first = row
+			}
 		}
 	}
-	return first, first.ID != ""
+	return first, first.ID != "" && last.StartedAt != nil && last.Owner == t.queued.Owner
+}
+
+// bookAgain gives our place up for a new one behind all others.
+func (t *machineTurn) bookAgain(ctx context.Context) error {
+	t.leave(ctx, "Booked again, to let one waiting job go first.")
+	t.queued.ExternalID = outOfTurnPrefix + randomID()
+	t.job.ExternalID = t.queued.ExternalID
+	t.place, t.renewedAt = turnRow{}, time.Time{}
+	return t.report(ctx, t.queued)
 }
 
 // keepNext books or renews the row that keeps the next turn. Someone who
 // checks it out on the board sends the job back to the order booked.
 func (t *machineTurn) keepNext(ctx context.Context) error {
-	t.holdSent = true
+	if !t.holdSent {
+		t.hold.ExternalID, t.holdSent = outOfTurnPrefix+randomID()+holdSuffix, true
+	}
 	body, err := postJSON(ctx, t.client, resourcesPath("work"), t.hold)
 	if err != nil {
 		return err
 	}
 	if err := json.Unmarshal(body, &t.held); err != nil {
 		return fmt.Errorf("decode the kept turn: %w", err)
-	}
-	if t.held.State != "running" {
-		t.say("the next turn was taken from us on the board; waiting in the order booked")
-		t.options.Next = false
 	}
 	return nil
 }
@@ -417,9 +436,10 @@ func (t *machineTurn) endHold(ctx context.Context) {
 	}
 	ended := t.hold
 	ended.State, ended.Note = "completed", "Not a job: the wait for the turn is over."
-	if _, err := postJSON(ctx, t.client, resourcesPath("work"), ended); err != nil {
+	if _, err := postJSON(context.WithoutCancel(ctx), t.client, resourcesPath("work"), ended); err != nil {
 		_, _ = fmt.Fprintf(t.stderr, "resource-board: the kept turn could not be given back (%v); it expires by itself\n", err)
 	}
+	t.held, t.holdSent = turnRow{}, false
 }
 
 // compiler names a compiler or linker in the machine's latest sample: a build
@@ -477,10 +497,10 @@ func (t *machineTurn) get(ctx context.Context, route string, into any) error {
 
 // leave gives the place up, so that nobody waits for it to expire. It names
 // the row by its external ID: the answer to the booking may still be under way.
-func (t *machineTurn) leave(ctx context.Context) {
+func (t *machineTurn) leave(ctx context.Context, note string) {
 	report := t.queued
-	report.State, report.Note = "cancelled", "Cancelled before its turn."
-	if _, err := postJSON(ctx, t.client, resourcesPath("work"), report); err != nil {
+	report.State, report.Note = "cancelled", note
+	if _, err := postJSON(context.WithoutCancel(ctx), t.client, resourcesPath("work"), report); err != nil {
 		_, _ = fmt.Fprintf(t.stderr, "resource-board: check-out could not be saved (%v); the place expires by itself\n", err)
 	}
 }

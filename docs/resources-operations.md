@@ -140,8 +140,10 @@ den-tool resources run --wait --next --max-wait 30m --host den-win11 --owner "Gi
   Meanwhile the board shows a second row that keeps the turn, "Keeps the next
   turn for: …". It counts as running, so nobody else starts. Check that row out
   to send the job back to the order booked.
-- After a job of the same `--owner`, `--next` lets one waiting job run first, so
-  two of its jobs never follow each other while someone waits.
+- When the last job to start there was the same `--owner`'s, `--next` lets one
+  waiting job of someone else run first, so two of its jobs never follow each
+  other while someone waits. If that job was booked later, `--next` gives up its
+  place and books a new one behind it.
 - `--max-wait 30m` starts the command after that time all the same, beside
   whatever runs, even when the board doesn't answer.
 

@@ -211,7 +211,11 @@ func startWaitingWith(t *testing.T, client *ResourcesClient, title string, scrip
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	job := &waitingJob{done: make(chan int, 1), cancel: cancel, stderr: &lockedBuffer{}}
-	report := resourceWorkReport{Host: "box", Title: title, Owner: "me", Resources: []string{}, State: "running", TTLSeconds: ttlSeconds, Source: "command", ExternalID: title, Note: "About a minute."}
+	owner := "me"
+	if name, _, named := strings.Cut(title, ": "); named {
+		owner = name
+	}
+	report := resourceWorkReport{Host: "box", Title: title, Owner: owner, Resources: []string{}, State: "running", TTLSeconds: ttlSeconds, Source: "command", ExternalID: title, Note: "About a minute."}
 	go func() {
 		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, options, timing, job.stderr)
 	}()
@@ -526,22 +530,78 @@ func TestResourcesRunNextGoesBeforePlacesBookedEarlier(t *testing.T) {
 	}
 }
 
-// Two jobs that both take the next turn go one after the other.
+// logged is a script that logs its start and end.
+func logged(name string, log string) string {
+	return fmt.Sprintf("echo -n '%s( ' >> %s; sleep 0.1; echo -n '%s) ' >> %s", name, log, name, log)
+}
+
+func wantOrder(t *testing.T, log string, want string, jobs ...*waitingJob) {
+	t.Helper()
+	for _, job := range jobs {
+		if code := job.exitCode(t); code != 0 {
+			t.Fatalf("exit code = %d\n%s", code, job.stderr)
+		}
+	}
+	if order, err := os.ReadFile(log); err != nil || strings.TrimSpace(string(order)) != want {
+		t.Fatalf("order = %q, %v, want %q", order, err, want)
+	}
+}
+
+// Jobs that take the next turn go one after the other, and one owner's let the
+// waiting job of another run between them. Nothing here has a longest wait.
 func TestResourcesRunNextTwice(t *testing.T) {
+	next := turnOptions{Next: true}
+	for name, test := range map[string]struct {
+		waiting bool
+		second  string
+		want    string
+	}{
+		"nobody else waits":           {false, "ci: a2", "a1( a1) a2( a2)"},
+		"another owner waits":         {true, "ci: a2", "a1( a1) b( b) a2( a2)"},
+		"two owners take the next":    {false, "cd: a2", "a1( a1) a2( a2)"},
+		"two owners, and a third one": {true, "cd: a2", "a1( a1) a2( a2) b( b)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ledger, client := newFakeLedger(t)
+			log := filepath.Join(t.TempDir(), "log")
+			render := ledger.book("running", "render", 0)
+			jobs := []*waitingJob{}
+			if test.waiting {
+				jobs = append(jobs, startWaiting(t, client, "someone: b", logged("b", log)))
+				eventually(t, "b is booked", func() bool { return ledger.state("someone: b") == "queued" })
+			}
+			jobs = append(jobs, startWaitingWith(t, client, "ci: a1", logged("a1", log), 180, next, quickTiming()))
+			eventually(t, "a1 keeps the turn", func() bool { return ledger.holds("running") == 1 })
+			jobs = append(jobs, startWaitingWith(t, client, test.second, logged("a2", log), 180, next, quickTiming()))
+			eventually(t, "a2 does too", func() bool { return ledger.holds("running") == 2 })
+			ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+			wantOrder(t, log, test.want, jobs...)
+			if ledger.holds("running") != 0 {
+				t.Fatal("a hold is still there")
+			}
+		})
+	}
+}
+
+// The job that is owed a turn may have been booked behind the one that yields.
+// It goes by the order booked, so the place before it has to go.
+func TestResourcesRunNextYieldsToALaterPlace(t *testing.T) {
 	ledger, client := newFakeLedger(t)
 	log := filepath.Join(t.TempDir(), "log")
-	render := ledger.book("running", "render", 0)
-	first := startNext(t, client, "first", log)
-	eventually(t, "the first keeps the turn", func() bool { return ledger.holds("running") == 1 })
-	second := startNext(t, client, "second", log)
-	eventually(t, "the second does too", func() bool { return ledger.holds("running") == 2 })
-	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
-	if first.exitCode(t) != 0 || second.exitCode(t) != 0 {
-		t.Fatalf("a job failed:\n%s\n%s", first.stderr, second.stderr)
+	ours := ledger.book("running", "build", 0)
+	ledger.change(func(*fakeLedger) { ours.Owner = "ci" })
+	b := startWaiting(t, client, "someone: b", logged("b", log))
+	eventually(t, "b is booked", func() bool { return ledger.state("someone: b") == "queued" })
+	next := startWaitingWith(t, client, "ci: a", logged("a", log), 180, turnOptions{Next: true}, quickTiming())
+	eventually(t, "a is booked", func() bool { return ledger.state("ci: a") == "queued" })
+	c := startWaiting(t, client, "other: c", logged("c", log))
+	eventually(t, "c is booked", func() bool { return ledger.state("other: c") == "queued" })
+	b.cancel()
+	if code := b.exitCode(t); code != 130 {
+		t.Fatalf("exit code = %d", code)
 	}
-	if order, err := os.ReadFile(log); err != nil || string(order) != "first starts\nfirst ends\nsecond starts\nsecond ends\n" {
-		t.Fatalf("order = %q, %v", order, err)
-	}
+	ledger.change(func(*fakeLedger) { ours.enter("completed", time.Now()) })
+	wantOrder(t, log, "c( c) a( a)", c, next)
 }
 
 func TestMachineTurnOwesOneJobBetweenTwoOfItsOwners(t *testing.T) {
@@ -553,11 +613,7 @@ func TestMachineTurnOwesOneJobBetweenTwoOfItsOwners(t *testing.T) {
 	ran := func(owner string, started, ended time.Duration) turnRow {
 		return turnRow{ID: "ran-" + owner, Owner: owner, State: "completed", CreatedAt: *at(3 * time.Hour), StartedAt: at(started), EndedAt: at(ended)}
 	}
-	hold := ran("ci", 2*time.Minute, time.Minute)
-	hold.ExternalID = "x" + holdSuffix
-	othersHold := ran("someone", 2*time.Minute, time.Minute)
-	othersHold.ExternalID = "y" + holdSuffix
-	stillRunning := turnRow{ID: "r", Owner: "ci", State: "running", StartedAt: at(time.Hour)}
+	hold := func(row turnRow) turnRow { row.ExternalID = "x" + holdSuffix; return row }
 	ours := ran("ci", 30*time.Minute, 20*time.Minute)
 	for name, test := range map[string]struct {
 		rows []turnRow
@@ -565,16 +621,21 @@ func TestMachineTurnOwesOneJobBetweenTwoOfItsOwners(t *testing.T) {
 	}{
 		"nothing of ours ran":                       {[]turnRow{place("a", time.Hour, 0)}, ""},
 		"ours ran last":                             {[]turnRow{ours, place("b", time.Minute, 0), place("a", time.Hour, 0)}, "a"},
-		"ours runs still":                           {[]turnRow{stillRunning, place("a", time.Hour, 0)}, "a"},
+		"ours runs still":                           {[]turnRow{{ID: "r", Owner: "ci", State: "running", StartedAt: at(time.Hour)}, place("a", time.Hour, 0)}, "a"},
 		"nobody waits":                              {[]turnRow{ours}, ""},
+		"only a job of ours waits":                  {[]turnRow{ours, {ID: "c", Owner: "ci", State: "queued", CreatedAt: now, UpdatedAt: now}}, ""},
 		"only a silent place waits":                 {[]turnRow{ours, place("a", time.Hour, 10*time.Minute)}, ""},
-		"another one ran since":                     {[]turnRow{ours, ran("someone", 10*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, ""},
-		"another one began beside ours":             {[]turnRow{ours, ran("someone", 25*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, "a"},
-		"only a wait of ours was cancelled":         {[]turnRow{hold, place("a", time.Hour, 0)}, ""},
-		"another one only kept a turn since we ran": {[]turnRow{ours, othersHold, place("a", time.Hour, 0)}, "a"},
+		"another one started since":                 {[]turnRow{ours, ran("someone", 10*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, ""},
+		"ours started beside another one":           {[]turnRow{ours, ran("someone", 40*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, "a"},
+		"only a wait of ours was cancelled":         {[]turnRow{hold(ours), place("a", time.Hour, 0)}, ""},
+		"another one only kept a turn since we ran": {[]turnRow{ours, hold(ran("someone", 2*time.Minute, time.Minute)), place("a", time.Hour, 0)}, "a"},
 	} {
 		turn := &machineTurn{timing: defaultTurnTiming(), queued: resourceWorkReport{Owner: "ci"}}
-		if owed, ok := turn.owedTurn(test.rows, now); owed.ID != test.want || ok != (test.want != "") {
+		owed, ok := turn.owedTurn(test.rows, now)
+		if !ok {
+			owed.ID = ""
+		}
+		if owed.ID != test.want {
 			t.Errorf("%s: owed %q, want %q", name, owed.ID, test.want)
 		}
 	}
@@ -584,31 +645,18 @@ func TestResourcesRunNextLetsOneWaitingJobRunBetween(t *testing.T) {
 	ledger, client := newFakeLedger(t)
 	log := filepath.Join(t.TempDir(), "log")
 	ours := ledger.book("running", "the build before", time.Minute)
-	ledger.change(func(*fakeLedger) { ours.Owner = "me" })
+	ledger.change(func(*fakeLedger) { ours.Owner = "ci" })
 	jobs := []*waitingJob{}
-	for _, title := range []string{"a", "b"} {
-		script := fmt.Sprintf("echo %s starts >> %s; sleep 0.2; echo %s ends >> %s", title, log, title, log)
-		jobs = append(jobs, startWaiting(t, client, title, script))
-		eventually(t, title+" is booked", func() bool { return ledger.state(title) == "queued" })
+	for _, name := range []string{"a", "b"} {
+		jobs = append(jobs, startWaiting(t, client, "someone: "+name, logged(name, log)))
+		eventually(t, name+" is booked", func() bool { return ledger.state("someone: "+name) == "queued" })
 	}
-	ledger.change(func(l *fakeLedger) {
-		for _, row := range l.rows[1:] {
-			row.Owner = "someone"
-		}
-	})
-	jobs = append(jobs, startNext(t, client, "next", log))
+	jobs = append(jobs, startWaitingWith(t, client, "ci: next", logged("next", log), 180, turnOptions{Next: true}, quickTiming()))
 	eventually(t, "it lets one go first", func() bool {
-		return strings.Contains(jobs[2].stderr.String(), "one waiting job, since the last turn was ours too: queued: a (someone)")
+		return strings.Contains(jobs[2].stderr.String(), "one waiting job, since the last turn was ours too: queued: someone: a (someone)")
 	})
 	ledger.change(func(*fakeLedger) { ours.enter("completed", time.Now()) })
-	for _, job := range jobs {
-		if code := job.exitCode(t); code != 0 {
-			t.Fatalf("exit code = %d\n%s", code, job.stderr)
-		}
-	}
-	if order, err := os.ReadFile(log); err != nil || string(order) != "a starts\na ends\nnext starts\nnext ends\nb starts\nb ends\n" {
-		t.Fatalf("order = %q, %v", order, err)
-	}
+	wantOrder(t, log, "a( a) next( next) b( b)", jobs...)
 }
 
 func TestResourcesRunMaxWaitStartsAllTheSame(t *testing.T) {
@@ -622,6 +670,24 @@ func TestResourcesRunMaxWaitStartsAllTheSame(t *testing.T) {
 		}
 		if ledger.state("job") != "completed" || ledger.state("render") != "running" || ledger.holds("running") != 0 {
 			t.Fatalf("job %s, render %s, %d holds", ledger.state("job"), ledger.state("render"), ledger.holds("running"))
+		}
+	})
+	t.Run("on time, however rarely it looks", func(t *testing.T) {
+		for name, slow := range map[string]func(*turnTiming){
+			"machine busy": func(timing *turnTiming) { timing.Look = time.Hour },
+			"machine free": func(timing *turnTiming) { timing.Confirm, timing.Look = time.Hour, 10*time.Millisecond },
+		} {
+			ledger, client := newFakeLedger(t)
+			if name == "machine busy" {
+				ledger.book("running", "render", 0)
+			}
+			timing := quickTiming()
+			slow(&timing)
+			began := time.Now()
+			job := startWaitingWith(t, client, "job", "true", 180, options, timing)
+			if code := job.exitCode(t); code != 0 || time.Since(began) < options.MaxWait || time.Since(began) > options.MaxWait+5*time.Second {
+				t.Fatalf("%s: exit code = %d after %s\n%s", name, code, time.Since(began), job.stderr)
+			}
 		}
 	})
 	t.Run("without the board, which learns of it later", func(t *testing.T) {
@@ -666,16 +732,35 @@ func TestResourcesRunNextGivesTheTurnBack(t *testing.T) {
 	if code := cancelled.exitCode(t); code != 130 || ledger.holds("running") != 0 || ledger.state("cancelled") != "cancelled" {
 		t.Fatalf("exit code = %d, row %s, %d holds", code, ledger.state("cancelled"), ledger.holds("running"))
 	}
-	// Someone takes the turn from the next one on the board: back in line.
-	job := startNext(t, client, "job", os.DevNull)
-	eventually(t, "it keeps the next turn", func() bool { return ledger.holds("running") == 1 })
-	ledger.change(func(l *fakeLedger) { l.rows[len(l.rows)-1].enter("cancelled", time.Now()) })
-	eventually(t, "it waits in the order booked", func() bool {
-		return strings.Contains(job.stderr.String(), "waiting for running: render (someone); queued: waiting (me)")
-	})
 	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
-	if waiting.exitCode(t) != 0 || job.exitCode(t) != 0 {
-		t.Fatalf("a job failed:\n%s\n%s", waiting.stderr, job.stderr)
+	if code := waiting.exitCode(t); code != 0 {
+		t.Fatalf("exit code = %d\n%s", code, waiting.stderr)
+	}
+}
+
+// Someone takes the turn back on the board, and the running job ends at once,
+// long before the next renewal: both jobs find the machine free.
+func TestResourcesRunNextLosesItsHoldOnTheBoard(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	render := ledger.book("running", "render", 0)
+	timing := quickTiming()
+	timing.Renew = time.Hour
+	first := startWaitingWith(t, client, "someone: first", logged("first", log), 180, turnOptions{}, timing)
+	eventually(t, "the first is booked", func() bool { return ledger.state("someone: first") == "queued" })
+	next := startWaitingWith(t, client, "ci: next", logged("next", log), 180, turnOptions{Next: true}, timing)
+	eventually(t, "the other one keeps the turn", func() bool { return ledger.holds("running") == 1 })
+	ledger.change(func(l *fakeLedger) {
+		for _, row := range l.rows {
+			if strings.HasSuffix(row.ExternalID, holdSuffix) {
+				row.enter("cancelled", time.Now())
+			}
+		}
+		render.enter("completed", time.Now())
+	})
+	wantOrder(t, log, "first( first) next( next)", first, next)
+	if !strings.Contains(next.stderr.String(), "taken from us on the board") {
+		t.Fatalf("it says nothing about it:\n%s", next.stderr)
 	}
 }
 
