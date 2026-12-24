@@ -33,6 +33,7 @@ const (
 	defaultCollectPoll   = 20 * time.Second
 	defaultProbeTimeout  = 28 * time.Second
 	appProbeTimeout      = 3 * time.Second
+	appSSHProbeTimeout   = 8 * time.Second
 	workbenchTTLSeconds  = 90
 	collectErrorTailSize = 600
 )
@@ -63,11 +64,14 @@ type resourcesCollectHost struct {
 }
 
 type resourcesCollectApp struct {
-	Name       string   `json:"name"`
-	Kind       string   `json:"kind"` // comfy (native queue), lemonade, or health
-	URL        string   `json:"url"`
-	HealthPath string   `json:"health_path"`
-	Resources  []string `json:"resources"`
+	Name        string   `json:"name"`
+	Kind        string   `json:"kind"` // comfy (native queue), lemonade, or health
+	URL         string   `json:"url"`
+	ProbeURL    string   `json:"probe_url,omitempty"`
+	ProbeViaSSH bool     `json:"probe_via_ssh,omitempty"`
+	Optional    bool     `json:"optional,omitempty"`
+	HealthPath  string   `json:"health_path"`
+	Resources   []string `json:"resources"`
 }
 
 type resourcesWorkbenchLink struct {
@@ -160,6 +164,11 @@ func loadResourcesCollectConfig(path string) (resourcesCollectConfig, error) {
 			}
 		default:
 			return config, fmt.Errorf("host %s: transport must be local, ssh, windows or push", host.ID)
+		}
+		for _, app := range host.Apps {
+			if app.ProbeViaSSH && len(host.SSH) == 0 {
+				return config, fmt.Errorf("host %s app %s: probe_via_ssh needs ssh arguments", host.ID, app.Name)
+			}
 		}
 	}
 	return config, nil
@@ -317,8 +326,24 @@ func httpGetBody(ctx context.Context, url string) ([]byte, error) {
 	return body, nil
 }
 
+const sshHTTPGetScript = "import sys, urllib.request\n" +
+	"with urllib.request.urlopen(sys.argv[1], timeout=3) as response:\n" +
+	"    sys.stdout.buffer.write(response.read(8 << 20))\n"
+
+func (c *resourcesCollector) fetchApp(ctx context.Context, host resourcesCollectHost, app resourcesCollectApp, path string) ([]byte, error) {
+	base := strings.TrimRight(firstNonEmptyString(app.ProbeURL, app.URL), "/")
+	target := base + path
+	if !app.ProbeViaSSH {
+		return c.httpGet(ctx, target)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, appSSHProbeTimeout)
+	defer cancel()
+	argv := append(sshArgv(host.SSH), "python3 - "+shellQuote(target))
+	return c.runProbe(probeCtx, argv, []byte(sshHTTPGetScript))
+}
+
 // apps probes native queues (ComfyUI) and HTTP health. Health establishes
-// readiness only; its queue stays unknown.
+// readiness only; its queue stays unknown. Optional apps are omitted while offline.
 func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost) {
 	if len(host.Apps) == 0 {
 		return
@@ -329,9 +354,8 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 			"name": app.Name, "kind": app.Kind, "url": app.URL, "resources": nonNilStrings(app.Resources),
 			"online": false, "running": nil, "queued": nil, "jobs": []any{}, "error": nil,
 		}
-		base := strings.TrimRight(app.URL, "/")
 		if app.Kind == "comfy" {
-			body, err := c.httpGet(ctx, base+"/queue")
+			body, err := c.fetchApp(ctx, host, app, "/queue")
 			if err == nil {
 				err = comfyQueue(body, row)
 			}
@@ -339,7 +363,7 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 				row["error"] = tail(err.Error(), 200)
 			}
 		} else if app.Kind == "lemonade" {
-			body, err := c.httpGet(ctx, base+"/api/v1/health")
+			body, err := c.fetchApp(ctx, host, app, "/api/v1/health")
 			if err == nil {
 				err = lemonadeHealth(body, row)
 			}
@@ -347,11 +371,14 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 				row["error"] = tail(err.Error(), 200)
 			}
 		} else {
-			if _, err := c.httpGet(ctx, base+firstNonEmptyString(app.HealthPath, "/health")); err != nil {
+			if _, err := c.fetchApp(ctx, host, app, firstNonEmptyString(app.HealthPath, "/health")); err != nil {
 				row["error"] = tail(err.Error(), 200)
 			} else {
 				row["online"] = true
 			}
+		}
+		if app.Optional && row["online"] != true {
+			continue
 		}
 		rows = append(rows, row)
 	}

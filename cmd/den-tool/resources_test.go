@@ -312,6 +312,79 @@ func TestLoadResourcesCollectConfigChecksTransports(t *testing.T) {
 	if err != nil || config.PollSeconds != 20 {
 		t.Fatalf("config = %+v, %v", config, err)
 	}
+	_ = os.WriteFile(path, []byte(`{"hosts":[{"id":"x","transport":"local","apps":[{"name":"Lemonade","kind":"lemonade","url":"http://127.0.0.1:13305","probe_via_ssh":true}]}]}`), 0o600)
+	if _, err := loadResourcesCollectConfig(path); err == nil || !strings.Contains(err.Error(), "probe_via_ssh") {
+		t.Fatalf("probe_via_ssh err = %v", err)
+	}
+}
+
+func TestOptionalSSHAppReportsWhenOnlineAndOmitsWhenOffline(t *testing.T) {
+	host := resourcesCollectHost{
+		ID:        "gpu-lab",
+		Transport: "ssh",
+		SSH:       []string{"gpu-lab"},
+		Apps: []resourcesCollectApp{
+			{Name: "ComfyUI", Kind: "comfy", URL: "http://192.168.1.20:8188"},
+			{Name: "Lemonade", Kind: "lemonade", URL: "http://192.168.1.20:13305", ProbeURL: "http://127.0.0.1:13305", ProbeViaSSH: true, Optional: true},
+		},
+	}
+
+	// Online: optional Lemonade is probed via SSH against probe_url and reported with its display URL.
+	fake, client := newFakeResources(t, nil)
+	var probedURL string
+	collector := &resourcesCollector{
+		config: resourcesCollectConfig{Hosts: []resourcesCollectHost{host}},
+		client: client,
+		stderr: &bytes.Buffer{},
+		httpGet: func(_ context.Context, url string) ([]byte, error) {
+			if url == "http://192.168.1.20:8188/queue" {
+				return []byte(`{"queue_running":[],"queue_pending":[]}`), nil
+			}
+			return nil, errors.New("unexpected httpGet: " + url)
+		},
+		runProbe: func(_ context.Context, argv []string, stdin []byte) ([]byte, error) {
+			probedURL = strings.Join(argv, " ")
+			if string(stdin) != sshHTTPGetScript {
+				t.Fatalf("unexpected probe script: %q", string(stdin))
+			}
+			return []byte(`{"status":"ok","version":"2026.50.10","all_models_loaded":[{"model_name":"gemma-4"}]}`), nil
+		},
+	}
+	collector.apps(context.Background(), host)
+	if !strings.Contains(probedURL, "http://127.0.0.1:13305/api/v1/health") {
+		t.Fatalf("expected SSH probe of localhost health URL, got %q", probedURL)
+	}
+	onlineApps := fake.find("POST", "/v1/resources/hosts/gpu-lab/apps")[0].Body["apps"].([]any)
+	if len(onlineApps) != 2 {
+		t.Fatalf("expected 2 apps when Lemonade is online, got %+v", onlineApps)
+	}
+	lem := onlineApps[1].(map[string]any)
+	if lem["name"] != "Lemonade" || lem["url"] != "http://192.168.1.20:13305" || lem["online"] != true {
+		t.Fatalf("unexpected Lemonade app row: %+v", lem)
+	}
+	models := lem["lemonade"].(map[string]any)["models"].([]any)
+	if len(models) != 1 || models[0] != "gemma-4" {
+		t.Fatalf("unexpected Lemonade models: %+v", models)
+	}
+
+	// Offline: optional Lemonade is omitted while non-optional ComfyUI stays reported.
+	fakeOff, clientOff := newFakeResources(t, nil)
+	collectorOff := &resourcesCollector{
+		config: resourcesCollectConfig{Hosts: []resourcesCollectHost{host}},
+		client: clientOff,
+		stderr: &bytes.Buffer{},
+		httpGet: func(_ context.Context, _ string) ([]byte, error) {
+			return []byte(`{"queue_running":[],"queue_pending":[]}`), nil
+		},
+		runProbe: func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+			return nil, errors.New("connection refused")
+		},
+	}
+	collectorOff.apps(context.Background(), host)
+	offlineApps := fakeOff.find("POST", "/v1/resources/hosts/gpu-lab/apps")[0].Body["apps"].([]any)
+	if len(offlineApps) != 1 || offlineApps[0].(map[string]any)["name"] != "ComfyUI" {
+		t.Fatalf("expected only ComfyUI when optional Lemonade is offline, got %+v", offlineApps)
+	}
 }
 
 func TestLemonadeHealthDistinguishesEmptyLoadedAndUnknown(t *testing.T) {

@@ -136,6 +136,15 @@
             "lab-comfy",
             "lab-cache"
           ]
+        },
+        {
+          "name": "Lemonade",
+          "kind": "lemonade",
+          "url": "http://192.168.1.20:13305",
+          "probe_url": "http://127.0.0.1:13305",
+          "probe_via_ssh": true,
+          "optional": true,
+          "resources": []
         }
       ],
       "note": "CPU, RAM and processes cover the Linux lab, not Windows desktop apps. Never start or stop the owner's lab to collect status.",

@@ -43,8 +43,9 @@ every `poll_seconds` (20s) it does four things:
    and queued jobs, with their node types. For `health` apps it checks HTTP
    readiness only, so their queue stays unknown. For `lemonade` apps it
    reads `/api/v1/health`, including every loaded model. A failed probe is
-   unknown, not an empty model list. The current configured servers are on
-   den-nimo and den-m5, port 13305.
+   unknown, not an empty model list. The always-on servers are on den-nimo and
+   den-m5 (port 13305); `gpu-lab` also probes its on-demand Lemonade server over
+   SSH (`probe_via_ssh` + `optional`) and reports it only while running.
 4. **Mirrors Workbench request files.** Queued and running request files
    become `workbench` work rows, timestamped with the file's modification
    time. A finished file closes only a row the ledger already shows as
