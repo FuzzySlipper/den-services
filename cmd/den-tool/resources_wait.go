@@ -25,6 +25,14 @@ const waitingNote = "Starts by itself when its turn comes."
 // report's own TTL is the running job's and may be shorter than a renewal.
 const waitingTTLSeconds = 180
 
+// A job that may start out of turn says so in its external ID, so that nobody
+// takes the places it goes before for abandoned. The row that keeps the next
+// turn for it has the same ID with a suffix.
+const (
+	outOfTurnPrefix = "out-of-turn-"
+	holdSuffix      = "-keeps-next-turn"
+)
+
 // turnTiming is how patiently a waiting job watches its machine.
 type turnTiming struct {
 	Look     time.Duration // between two looks at the board
@@ -32,6 +40,12 @@ type turnTiming struct {
 	Renew    time.Duration // between two renewals of the job's own place
 	PassOver time.Duration // how long a free machine is kept for a silent place
 	Silent   time.Duration // a place not renewed for this long is silent
+}
+
+// turnOptions change the rules for a job that cannot stand in line for long.
+type turnOptions struct {
+	Next    bool          // go before the places already booked, but not beside a running job
+	MaxWait time.Duration // start after this long all the same; 0 waits for good
 }
 
 func defaultTurnTiming() turnTiming {
@@ -47,19 +61,22 @@ const turnFinishedRows = 50
 
 // turnRow is the part of a work row the queue goes by.
 type turnRow struct {
-	ID        string     `json:"id"`
-	State     string     `json:"state"`
-	Title     string     `json:"title"`
-	Owner     string     `json:"owner"`
-	Stale     bool       `json:"stale"`
-	CreatedAt time.Time  `json:"created_at"`
-	StartedAt *time.Time `json:"started_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	ExpiresAt time.Time  `json:"expires_at"`
-	EndedAt   *time.Time `json:"ended_at"`
+	ID         string     `json:"id"`
+	ExternalID string     `json:"external_id"`
+	State      string     `json:"state"`
+	Title      string     `json:"title"`
+	Owner      string     `json:"owner"`
+	Stale      bool       `json:"stale"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	EndedAt    *time.Time `json:"ended_at"`
 }
 
 func (r turnRow) label() string { return fmt.Sprintf("%s: %s (%s)", r.State, r.Title, r.Owner) }
+
+func (r turnRow) hold() bool { return strings.HasSuffix(r.ExternalID, holdSuffix) }
 
 func (r turnRow) active() bool  { return r.State == "queued" || r.State == "running" }
 func (r turnRow) running() bool { return r.State == "running" && !r.Stale }
@@ -79,9 +96,9 @@ func (r turnRow) busyUntil() time.Time {
 }
 
 // overtook reports whether this job was booked behind the place, waited, and
-// started since the place was last renewed.
+// started in the order booked since the place was last renewed.
 func (r turnRow) overtook(place turnRow) bool {
-	return r.StartedAt != nil && r.StartedAt.After(r.CreatedAt) && place.before(r) && r.StartedAt.After(place.UpdatedAt)
+	return !strings.HasPrefix(r.ExternalID, outOfTurnPrefix) && r.StartedAt != nil && r.StartedAt.After(r.CreatedAt) && place.before(r) && r.StartedAt.After(place.UpdatedAt)
 }
 
 func (r turnRow) before(other turnRow) bool {
@@ -99,9 +116,18 @@ type machineTurn struct {
 	client *ResourcesClient
 	queued resourceWorkReport // the place
 	job    resourceWorkReport // the same row once it is our turn
-	timing turnTiming
-	stderr io.Writer
+	// hold keeps the next turn for a job that goes before places booked
+	// earlier. It is a row of its own that counts as running, which every
+	// waiting job respects, whatever version it runs; the job's own row keeps
+	// its true start.
+	hold    resourceWorkReport
+	options turnOptions
+	timing  turnTiming
+	stderr  io.Writer
 
+	booked     time.Time
+	holdSent   bool    // the hold may be on the board, whether or not it answered
+	held       turnRow // the hold on the board; no ID before it answered
 	place      turnRow
 	renewedAt  time.Time
 	clockSkew  time.Duration   // the ledger's clock ahead of ours
@@ -115,7 +141,7 @@ var errPlaceEnded = errors.New("our place was checked out on the board, so the c
 
 // runResourcesWaiting is "resources run --wait": book a place, wait for the
 // turn, then run the command as resources run does.
-func runResourcesWaiting(ctx context.Context, command []string, client *ResourcesClient, report resourceWorkReport, timing turnTiming, stderr io.Writer) int {
+func runResourcesWaiting(ctx context.Context, command []string, client *ResourcesClient, report resourceWorkReport, options turnOptions, timing turnTiming, stderr io.Writer) int {
 	child := exec.CommandContext(ctx, command[0], command[1:]...)
 	// runForwardingSignals handles cancellation after the command has started.
 	child.Cancel = nil
@@ -125,12 +151,23 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 		return 127
 	}
 	report.State = "running"
+	if options != (turnOptions{}) {
+		report.ExternalID = outOfTurnPrefix + report.ExternalID
+	}
 	queued := report
 	queued.State, queued.TTLSeconds = "queued", waitingTTLSeconds
 	queued.Note = strings.TrimSpace(waitingNote + " " + report.Note)
-	turn := &machineTurn{client: client, queued: queued, job: report, timing: timing, stderr: stderr, announced: map[string]bool{}}
-	booked := time.Now()
-	if err := turn.wait(ctx); err != nil {
+	hold := report
+	hold.TTLSeconds, hold.ExternalID, hold.Resources = waitingTTLSeconds, report.ExternalID+holdSuffix, []string{}
+	hold.Title = "Keeps the next turn for: " + report.Title
+	hold.Note = "Not a job: it starts when what runs now has ended."
+	turn := &machineTurn{
+		client: client, queued: queued, job: report, hold: hold, options: options, timing: timing, stderr: stderr,
+		booked: time.Now(), announced: map[string]bool{},
+	}
+	err := turn.wait(ctx)
+	turn.endHold(context.WithoutCancel(ctx))
+	if err != nil {
 		if ctx.Err() != nil {
 			turn.leave(context.WithoutCancel(ctx))
 			_, _ = fmt.Fprintln(stderr, "den-tool resources: cancelled before starting the command")
@@ -139,28 +176,38 @@ func runResourcesWaiting(ctx context.Context, command []string, client *Resource
 		_, _ = fmt.Fprintf(stderr, "den-tool resources: %v\n", err)
 		return 1
 	}
-	turn.say("our turn after %s", time.Since(booked).Round(time.Second))
-	return runReportedCommand(ctx, child, &workReporter{client: client, stderr: stderr, id: turn.place.ID}, report, nil)
+	turn.say("our turn after %s", time.Since(turn.booked).Round(time.Second))
+	reporter := &workReporter{client: client, stderr: stderr}
+	if turn.place.State == "running" {
+		reporter.id = turn.place.ID
+	}
+	return runReportedCommand(ctx, child, reporter, report, nil)
 }
 
 // wait returns once the board shows our place as the running job. A board that
 // does not answer keeps it waiting: nothing starts unseen on a machine that
-// others are using.
+// others are using. Only the longest wait ends that: the command then starts,
+// and its row says so as soon as the board answers.
 func (t *machineTurn) wait(ctx context.Context) error {
 	for free := 0; ; {
 		ahead, err := t.look(ctx)
 		if err == nil && len(ahead) == 0 {
-			if free++; free == 2 {
-				if err = t.report(ctx, t.job); err == nil {
-					return nil
+			free++
+		}
+		overdue := t.options.MaxWait > 0 && time.Since(t.booked) >= t.options.MaxWait
+		if ctx.Err() == nil && !endsWait(err) && (free == 2 || overdue) {
+			err = t.report(ctx, t.job)
+			if err == nil || overdue && ctx.Err() == nil && !endsWait(err) {
+				if free < 2 {
+					t.say("waited for the longest time allowed, %s; starting all the same", t.options.MaxWait)
 				}
+				return nil
 			}
 		}
-		var refused *ResourcesHTTPError
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case errors.Is(err, errPlaceEnded), errors.As(err, &refused) && refused.StatusCode < http.StatusInternalServerError:
+		case endsWait(err):
 			return err
 		case err != nil:
 			ahead = []string{fmt.Sprintf("the board, which does not answer (%v)", err)}
@@ -181,11 +228,22 @@ func (t *machineTurn) wait(ctx context.Context) error {
 	}
 }
 
+// endsWait reports an answer that waiting longer does not change.
+func endsWait(err error) bool {
+	var refused *ResourcesHTTPError
+	return errors.Is(err, errPlaceEnded) || errors.As(err, &refused) && refused.StatusCode < http.StatusInternalServerError
+}
+
 // look renews the place when that is due and returns what is still ahead.
 func (t *machineTurn) look(ctx context.Context) ([]string, error) {
 	if time.Since(t.renewedAt) >= t.timing.Renew {
 		if err := t.report(ctx, t.queued); err != nil {
 			return nil, err
+		}
+		if t.held.ID != "" {
+			if err := t.keepNext(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var ledger struct {
@@ -207,6 +265,12 @@ func (t *machineTurn) look(ctx context.Context) ([]string, error) {
 	}
 	now := time.Now().Add(t.clockSkew)
 	ahead := t.ahead(ledger.Work, now)
+	if t.options.Next {
+		var err error
+		if ahead, err = t.aheadOfNext(ctx, ledger.Work, now); err != nil {
+			return nil, err
+		}
+	}
 	if len(ahead) > 0 {
 		return ahead, nil
 	}
@@ -274,6 +338,88 @@ func (t *machineTurn) ahead(rows []turnRow, now time.Time) []string {
 		queued = append(queued, row.label())
 	}
 	return append(running, queued...)
+}
+
+// aheadOfNext lists what a job waits for that takes the next turn: the running
+// jobs, and one waiting job when the last turn was its own owner's. From then
+// on it keeps the turn, and looks again for a job that was about to start.
+func (t *machineTurn) aheadOfNext(ctx context.Context, rows []turnRow, now time.Time) ([]string, error) {
+	var running []string
+	for _, row := range rows {
+		if row.running() && row.ID != t.held.ID && (!row.hold() || t.held.ID == "" || row.before(t.held)) {
+			running = append(running, row.label())
+		}
+	}
+	if t.held.ID != "" {
+		return running, nil
+	}
+	if owed, ok := t.owedTurn(rows, now); ok {
+		return append(running, "one waiting job, since the last turn was ours too: "+owed.label()), nil
+	}
+	if err := t.keepNext(ctx); err != nil {
+		return nil, err
+	}
+	return append(running, "whatever is starting just now"), nil
+}
+
+// owedTurn finds the first live place that waits while nobody else has had a
+// turn since our owner's last job.
+func (t *machineTurn) owedTurn(rows []turnRow, now time.Time) (turnRow, bool) {
+	var ours time.Time
+	for _, row := range rows {
+		if row.Owner != t.queued.Owner || row.hold() {
+			continue
+		}
+		if row.running() {
+			ours = now
+		} else if left := row.busyUntil(); left.After(ours) {
+			ours = left
+		}
+	}
+	if ours.IsZero() {
+		return turnRow{}, false
+	}
+	var first turnRow
+	for _, row := range rows {
+		switch {
+		case row.Owner == t.queued.Owner || row.hold():
+		case row.StartedAt != nil && row.StartedAt.After(ours):
+			return turnRow{}, false
+		case row.waiting() && now.Sub(row.UpdatedAt) < t.timing.Silent && (first.ID == "" || row.before(first)):
+			first = row
+		}
+	}
+	return first, first.ID != ""
+}
+
+// keepNext books or renews the row that keeps the next turn. Someone who
+// checks it out on the board sends the job back to the order booked.
+func (t *machineTurn) keepNext(ctx context.Context) error {
+	t.holdSent = true
+	body, err := postJSON(ctx, t.client, resourcesPath("work"), t.hold)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, &t.held); err != nil {
+		return fmt.Errorf("decode the kept turn: %w", err)
+	}
+	if t.held.State != "running" {
+		t.say("the next turn was taken from us on the board; waiting in the order booked")
+		t.options.Next = false
+	}
+	return nil
+}
+
+// endHold gives the kept turn back, or away to our own job.
+func (t *machineTurn) endHold(ctx context.Context) {
+	if !t.holdSent {
+		return
+	}
+	ended := t.hold
+	ended.State, ended.Note = "completed", "Not a job: the wait for the turn is over."
+	if _, err := postJSON(ctx, t.client, resourcesPath("work"), ended); err != nil {
+		_, _ = fmt.Fprintf(t.stderr, "resource-board: the kept turn could not be given back (%v); it expires by itself\n", err)
+	}
 }
 
 // compiler names a compiler or linker in the machine's latest sample: a build

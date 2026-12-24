@@ -34,7 +34,10 @@ Claims are advisory: they warn about overlaps and never grant exclusivity.
                                 record completed/failed/cancelled. With --wait,
                                 queue for the host and start COMMAND by itself
                                 when nothing runs there and no place was booked
-                                before; run it in the background
+                                before; run it in the background. --next goes
+                                before booked places, though not twice in a row
+                                while others wait; --max-wait 30m starts after
+                                that time all the same
   report --source S --job-id J --purpose P [work flags] [--state S]
                                 an application's report for its own job
   heartbeat ID [--note N]       renew a check-in

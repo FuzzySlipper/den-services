@@ -126,22 +126,39 @@ To cancel, stop the command (Ctrl+C or SIGTERM: exit 130 while it waits) or
 check its place out on the board. Claims stay advisory: a plain
 `resources run` starts at once, whoever is waiting.
 
+### A job that can't stand in line
+
+`--next` and `--max-wait` are for a job that others wait for, such as a release's
+build. A timing doesn't need them.
+
+```sh
+den-tool resources run --wait --next --max-wait 30m --host den-win11 --owner "GitHub Actions" \
+  --project rusty-engine --purpose "Release build" -- ./build.sh
+```
+
+- `--next` waits for the running job and goes before the places already booked.
+  Meanwhile the board shows a second row that keeps the turn, "Keeps the next
+  turn for: …". It counts as running, so nobody else starts. Check that row out
+  to send the job back to the order booked.
+- After a job of the same `--owner`, `--next` lets one waiting job run first, so
+  two of its jobs never follow each other while someone waits.
+- `--max-wait 30m` starts the command after that time all the same, beside
+  whatever runs, even when the board doesn't answer.
+
 ### GitHub's jobs on den-win11
 
-The GitHub runner on den-win11 checks each job in when it starts and out when it
-ends, with two hooks from `deployment/ci-runner/`. They live in `C:\ci\board`,
-and `C:\ci\runner\.env` names them:
+Rusty Engine's release builds its Windows pair on den-win11 and takes its turn
+there with `C:\ci\board\den-tool.exe` and the options above (`pair-windows` in
+its `pair.yml`; what that means for a release is in its
+`docs/csharp-distribution.md`). GitHub's log is public, so den-tool's own
+messages, which name other jobs, go to `C:\ci\board\turn.log`.
 
-```
-ACTIONS_RUNNER_HOOK_JOB_STARTED=C:\ci\board\job-started.ps1
-ACTIONS_RUNNER_HOOK_JOB_COMPLETED=C:\ci\board\job-completed.ps1
-```
+After a change to `resources run`, replace that copy while no release builds:
 
-A board that does not answer costs a job at most five seconds. A missing script
-fails every job, so remove the lines from `.env` before the files. The runner
-reads `.env` when its service starts; restart it only while no `Runner.Worker`
-process runs. If the machine stops in the middle of a job, its row stays for up
-to 90 minutes: check it out on the board.
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o den-tool.exe ./cmd/den-tool
+scp den-tool.exe den-win11:C:/ci/board/den-tool.exe
+```
 
 ## Route a headless build
 

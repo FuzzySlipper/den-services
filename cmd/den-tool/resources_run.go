@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,7 +21,9 @@ import (
 // problems only warn: the work always runs. With --wait the command first
 // waits for its turn on the machine (runResourcesWaiting).
 func runResourcesRun(args []string, client *ResourcesClient, stderr io.Writer) int {
-	flags, err := parseResourcesFlags(args, workFlagNames, map[string]bool{"wait": true})
+	valueFlags := maps.Clone(workFlagNames)
+	valueFlags["max-wait"] = true
+	flags, err := parseResourcesFlags(args, valueFlags, map[string]bool{"wait": true, "next": true})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "den-tool resources: %v\n", err)
 		return 2
@@ -36,14 +39,25 @@ func runResourcesRun(args []string, client *ResourcesClient, stderr io.Writer) i
 		return 2
 	}
 	report.Source, report.ExternalID = "command", randomID()
+	if !flags.has("wait") && (flags.has("next") || flags.has("max-wait")) {
+		_, _ = fmt.Fprintln(stderr, "den-tool resources: --next and --max-wait go with --wait")
+		return 2
+	}
 	if flags.has("wait") {
 		if flags.has("state") {
 			_, _ = fmt.Fprintln(stderr, "den-tool resources: --wait books a queued place itself; leave out --state")
 			return 2
 		}
+		options := turnOptions{Next: flags.has("next")}
+		if flags.has("max-wait") {
+			if options.MaxWait, err = time.ParseDuration(flags.get("max-wait", "")); err != nil || options.MaxWait <= 0 {
+				_, _ = fmt.Fprintln(stderr, "den-tool resources: --max-wait takes a positive duration such as 30m")
+				return 2
+			}
+		}
 		ctx, stop := cancelOnSignals()
 		defer stop()
-		return runResourcesWaiting(ctx, command, client, report, defaultTurnTiming(), stderr)
+		return runResourcesWaiting(ctx, command, client, report, options, defaultTurnTiming(), stderr)
 	}
 	child := exec.Command(command[0], command[1:]...)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr

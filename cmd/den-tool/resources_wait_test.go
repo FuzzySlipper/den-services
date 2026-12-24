@@ -58,6 +58,7 @@ type fakeLedger struct {
 	failing   bool
 	looks     int                   // how often a job found nothing ahead and looked at the machine
 	onRunning func(*ledgerRow) bool // called before a row turns to running; false fails the request
+	onHold    func()                // called when a kept turn is on the board, before the answer
 }
 
 func newFakeLedger(t *testing.T) (*fakeLedger, *ResourcesClient) {
@@ -134,6 +135,9 @@ func (l *fakeLedger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			row.ExpiresAt = row.UpdatedAt.Add(time.Duration(row.TTLSeconds * float64(time.Second)))
 			row.history = append(row.history, row.State+": "+row.Note)
 		}
+		if l.onHold != nil && row.State == "running" && strings.HasSuffix(row.ExternalID, holdSuffix) {
+			l.onHold()
+		}
 		_ = json.NewEncoder(w).Encode(row)
 	}
 }
@@ -199,17 +203,17 @@ func (b *lockedBuffer) String() string {
 
 func startWaiting(t *testing.T, client *ResourcesClient, title string, script string) *waitingJob {
 	t.Helper()
-	return startWaitingWith(t, client, title, script, 180, quickTiming())
+	return startWaitingWith(t, client, title, script, 180, turnOptions{}, quickTiming())
 }
 
-func startWaitingWith(t *testing.T, client *ResourcesClient, title string, script string, ttlSeconds float64, timing turnTiming) *waitingJob {
+func startWaitingWith(t *testing.T, client *ResourcesClient, title string, script string, ttlSeconds float64, options turnOptions, timing turnTiming) *waitingJob {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	job := &waitingJob{done: make(chan int, 1), cancel: cancel, stderr: &lockedBuffer{}}
 	report := resourceWorkReport{Host: "box", Title: title, Owner: "me", Resources: []string{}, State: "running", TTLSeconds: ttlSeconds, Source: "command", ExternalID: title, Note: "About a minute."}
 	go func() {
-		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, timing, job.stderr)
+		job.done <- runResourcesWaiting(ctx, []string{"sh", "-c", script}, client, report, options, timing, job.stderr)
 	}()
 	return job
 }
@@ -318,6 +322,7 @@ func TestMachineTurnGoesByTheLedgerForAbandonedPlaces(t *testing.T) {
 		"just fallen idle":                                   {ended(2*time.Hour, 2*time.Hour), true},
 		"a job behind it waited and has started":             {ended(10*time.Minute, 5*time.Minute), false},
 		"a job behind it started without waiting":            {ended(5*time.Minute, 5*time.Minute), true},
+		"a job that may go out of turn has started":          {turnRow{ID: "b", ExternalID: outOfTurnPrefix + "b", State: "completed", CreatedAt: *at(10 * time.Minute), StartedAt: at(5 * time.Minute), EndedAt: at(time.Second)}, true},
 		"a job before it waited and has started":             {ended(2*time.Hour, 5*time.Minute), true},
 		"a job behind it that started before it was renewed": {ended(59*time.Minute, 58*time.Minute), true},
 		"a lost job counts until it expired":                 {turnRow{ID: "b", State: "running", Stale: true, CreatedAt: *at(2 * time.Hour), StartedAt: at(2 * time.Hour), ExpiresAt: *at(time.Minute)}, true},
@@ -396,7 +401,7 @@ func TestResourcesRunWaitStartsOnlyWhatTheBoardShowsRunning(t *testing.T) {
 	t.Run("checked out between the two looks", func(t *testing.T) {
 		ledger, client := newFakeLedger(t)
 		marker := filepath.Join(t.TempDir(), "started")
-		job := startWaitingWith(t, client, "job", "touch "+marker, 180, timing)
+		job := startWaitingWith(t, client, "job", "touch "+marker, 180, turnOptions{}, timing)
 		eventually(t, "the first free look", func() bool {
 			ledger.mu.Lock()
 			defer ledger.mu.Unlock()
@@ -441,9 +446,9 @@ func TestResourcesRunWaitKeepsItsPlaceWithAShortTTL(t *testing.T) {
 	render := ledger.book("running", "render", 0)
 	timing := quickTiming()
 	timing.Renew = time.Hour
-	first := startWaitingWith(t, client, "first", "echo first >> "+log+"; sleep 0.1", 0.01, timing)
+	first := startWaitingWith(t, client, "first", "echo first >> "+log+"; sleep 0.1", 0.01, turnOptions{}, timing)
 	eventually(t, "the first is booked", func() bool { return ledger.state("first") == "queued" })
-	second := startWaitingWith(t, client, "second", "echo second >> "+log, 180, timing)
+	second := startWaitingWith(t, client, "second", "echo second >> "+log, 180, turnOptions{}, timing)
 	eventually(t, "the second is booked", func() bool { return ledger.state("second") == "queued" })
 	time.Sleep(100 * time.Millisecond)
 	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
@@ -462,7 +467,7 @@ func TestResourcesRunWaitRenewsAnExpiredPlace(t *testing.T) {
 	render := ledger.book("running", "render", 0)
 	timing := quickTiming()
 	timing.Renew = time.Hour
-	job := startWaitingWith(t, client, "job", "true", 180, timing)
+	job := startWaitingWith(t, client, "job", "true", 180, turnOptions{}, timing)
 	eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
 	ledger.change(func(l *fakeLedger) { l.rows[1].ExpiresAt = time.Now().Add(-time.Second) })
 	eventually(t, "the place is renewed", func() bool {
@@ -473,6 +478,215 @@ func TestResourcesRunWaitRenewsAnExpiredPlace(t *testing.T) {
 	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
 	if code := job.exitCode(t); code != 0 {
 		t.Fatalf("exit code = %d\n%s", code, job.stderr)
+	}
+}
+
+// startNext starts a job that takes the next turn and logs its start and end.
+func startNext(t *testing.T, client *ResourcesClient, title string, log string) *waitingJob {
+	t.Helper()
+	script := fmt.Sprintf("echo %s starts >> %s; sleep 0.1; echo %s ends >> %s", title, log, title, log)
+	return startWaitingWith(t, client, title, script, 180, turnOptions{Next: true, MaxWait: time.Minute}, quickTiming())
+}
+
+func (l *fakeLedger) holds(state string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := 0
+	for _, row := range l.rows {
+		if strings.HasSuffix(row.ExternalID, holdSuffix) && row.State == state {
+			count++
+		}
+	}
+	return count
+}
+
+func TestResourcesRunNextGoesBeforePlacesBookedEarlier(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	render := ledger.book("running", "render", 0)
+	waiting := startWaiting(t, client, "waiting", "echo waiting >> "+log)
+	eventually(t, "the other job is booked", func() bool { return ledger.state("waiting") == "queued" })
+	next := startNext(t, client, "next", log)
+	eventually(t, "it keeps the next turn", func() bool { return ledger.holds("running") == 1 })
+	eventually(t, "the other job sees that", func() bool {
+		return strings.Contains(waiting.stderr.String(), "running: Keeps the next turn for: next (me)")
+	})
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a job started beside a running one: %v", err)
+	}
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	if next.exitCode(t) != 0 || waiting.exitCode(t) != 0 {
+		t.Fatalf("a job failed:\n%s\n%s", next.stderr, waiting.stderr)
+	}
+	if order, err := os.ReadFile(log); err != nil || string(order) != "next starts\nnext ends\nwaiting\n" {
+		t.Fatalf("order = %q, %v", order, err)
+	}
+	if ledger.holds("running") != 0 || ledger.holds("completed") != 1 {
+		t.Fatalf("the hold is still there: %+v", ledger.rows)
+	}
+}
+
+// Two jobs that both take the next turn go one after the other.
+func TestResourcesRunNextTwice(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	render := ledger.book("running", "render", 0)
+	first := startNext(t, client, "first", log)
+	eventually(t, "the first keeps the turn", func() bool { return ledger.holds("running") == 1 })
+	second := startNext(t, client, "second", log)
+	eventually(t, "the second does too", func() bool { return ledger.holds("running") == 2 })
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	if first.exitCode(t) != 0 || second.exitCode(t) != 0 {
+		t.Fatalf("a job failed:\n%s\n%s", first.stderr, second.stderr)
+	}
+	if order, err := os.ReadFile(log); err != nil || string(order) != "first starts\nfirst ends\nsecond starts\nsecond ends\n" {
+		t.Fatalf("order = %q, %v", order, err)
+	}
+}
+
+func TestMachineTurnOwesOneJobBetweenTwoOfItsOwners(t *testing.T) {
+	now := time.Now()
+	at := func(ago time.Duration) *time.Time { value := now.Add(-ago); return &value }
+	place := func(id string, created, updated time.Duration) turnRow {
+		return turnRow{ID: id, Owner: "someone", State: "queued", CreatedAt: *at(created), UpdatedAt: *at(updated)}
+	}
+	ran := func(owner string, started, ended time.Duration) turnRow {
+		return turnRow{ID: "ran-" + owner, Owner: owner, State: "completed", CreatedAt: *at(3 * time.Hour), StartedAt: at(started), EndedAt: at(ended)}
+	}
+	hold := ran("ci", 2*time.Minute, time.Minute)
+	hold.ExternalID = "x" + holdSuffix
+	othersHold := ran("someone", 2*time.Minute, time.Minute)
+	othersHold.ExternalID = "y" + holdSuffix
+	stillRunning := turnRow{ID: "r", Owner: "ci", State: "running", StartedAt: at(time.Hour)}
+	ours := ran("ci", 30*time.Minute, 20*time.Minute)
+	for name, test := range map[string]struct {
+		rows []turnRow
+		want string
+	}{
+		"nothing of ours ran":                       {[]turnRow{place("a", time.Hour, 0)}, ""},
+		"ours ran last":                             {[]turnRow{ours, place("b", time.Minute, 0), place("a", time.Hour, 0)}, "a"},
+		"ours runs still":                           {[]turnRow{stillRunning, place("a", time.Hour, 0)}, "a"},
+		"nobody waits":                              {[]turnRow{ours}, ""},
+		"only a silent place waits":                 {[]turnRow{ours, place("a", time.Hour, 10*time.Minute)}, ""},
+		"another one ran since":                     {[]turnRow{ours, ran("someone", 10*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, ""},
+		"another one began beside ours":             {[]turnRow{ours, ran("someone", 25*time.Minute, 5*time.Minute), place("a", time.Hour, 0)}, "a"},
+		"only a wait of ours was cancelled":         {[]turnRow{hold, place("a", time.Hour, 0)}, ""},
+		"another one only kept a turn since we ran": {[]turnRow{ours, othersHold, place("a", time.Hour, 0)}, "a"},
+	} {
+		turn := &machineTurn{timing: defaultTurnTiming(), queued: resourceWorkReport{Owner: "ci"}}
+		if owed, ok := turn.owedTurn(test.rows, now); owed.ID != test.want || ok != (test.want != "") {
+			t.Errorf("%s: owed %q, want %q", name, owed.ID, test.want)
+		}
+	}
+}
+
+func TestResourcesRunNextLetsOneWaitingJobRunBetween(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	log := filepath.Join(t.TempDir(), "log")
+	ours := ledger.book("running", "the build before", time.Minute)
+	ledger.change(func(*fakeLedger) { ours.Owner = "me" })
+	jobs := []*waitingJob{}
+	for _, title := range []string{"a", "b"} {
+		script := fmt.Sprintf("echo %s starts >> %s; sleep 0.2; echo %s ends >> %s", title, log, title, log)
+		jobs = append(jobs, startWaiting(t, client, title, script))
+		eventually(t, title+" is booked", func() bool { return ledger.state(title) == "queued" })
+	}
+	ledger.change(func(l *fakeLedger) {
+		for _, row := range l.rows[1:] {
+			row.Owner = "someone"
+		}
+	})
+	jobs = append(jobs, startNext(t, client, "next", log))
+	eventually(t, "it lets one go first", func() bool {
+		return strings.Contains(jobs[2].stderr.String(), "one waiting job, since the last turn was ours too: queued: a (someone)")
+	})
+	ledger.change(func(*fakeLedger) { ours.enter("completed", time.Now()) })
+	for _, job := range jobs {
+		if code := job.exitCode(t); code != 0 {
+			t.Fatalf("exit code = %d\n%s", code, job.stderr)
+		}
+	}
+	if order, err := os.ReadFile(log); err != nil || string(order) != "a starts\na ends\nnext starts\nnext ends\nb starts\nb ends\n" {
+		t.Fatalf("order = %q, %v", order, err)
+	}
+}
+
+func TestResourcesRunMaxWaitStartsAllTheSame(t *testing.T) {
+	options := turnOptions{Next: true, MaxWait: 200 * time.Millisecond}
+	t.Run("beside a running job", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		ledger.book("running", "render", 0)
+		job := startWaitingWith(t, client, "job", "true", 180, options, quickTiming())
+		if code := job.exitCode(t); code != 0 || !strings.Contains(job.stderr.String(), "waited for the longest time allowed") {
+			t.Fatalf("exit code = %d\n%s", code, job.stderr)
+		}
+		if ledger.state("job") != "completed" || ledger.state("render") != "running" || ledger.holds("running") != 0 {
+			t.Fatalf("job %s, render %s, %d holds", ledger.state("job"), ledger.state("render"), ledger.holds("running"))
+		}
+	})
+	t.Run("without the board, which learns of it later", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		render := ledger.book("running", "render", 0)
+		marker := filepath.Join(t.TempDir(), "started")
+		job := startWaitingWith(t, client, "job", "touch "+marker+"; sleep 3", 3, options, quickTiming())
+		eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
+		ledger.change(func(l *fakeLedger) { l.failing = true })
+		eventually(t, "it starts", func() bool { _, err := os.Stat(marker); return err == nil })
+		ledger.change(func(l *fakeLedger) { l.failing = false; render.enter("completed", time.Now()) })
+		eventually(t, "the board shows it running", func() bool { return ledger.state("job") == "running" })
+		if code := job.exitCode(t); code != 0 || ledger.state("job") != "completed" {
+			t.Fatalf("exit code = %d, row %s\n%s", code, ledger.state("job"), job.stderr)
+		}
+	})
+	t.Run("not when its place was checked out", func(t *testing.T) {
+		ledger, client := newFakeLedger(t)
+		ledger.book("running", "render", 0)
+		job := startWaitingWith(t, client, "job", "true", 180, turnOptions{MaxWait: time.Minute}, quickTiming())
+		eventually(t, "the job is booked", func() bool { return ledger.state("job") == "queued" })
+		ledger.change(func(l *fakeLedger) { l.rows[1].enter("cancelled", time.Now()) })
+		if code := job.exitCode(t); code != 1 {
+			t.Fatalf("exit code = %d\n%s", code, job.stderr)
+		}
+	})
+}
+
+func TestResourcesRunNextGivesTheTurnBack(t *testing.T) {
+	ledger, client := newFakeLedger(t)
+	render := ledger.book("running", "render", 0)
+	waiting := startWaiting(t, client, "waiting", "true")
+	eventually(t, "the other job is booked", func() bool { return ledger.state("waiting") == "queued" })
+	// Cancelled while the board still answers, the worst moment.
+	kept := make(chan struct{})
+	ledger.change(func(l *fakeLedger) {
+		l.onHold = func() { l.onHold = nil; close(kept); time.Sleep(50 * time.Millisecond) }
+	})
+	cancelled := startNext(t, client, "cancelled", os.DevNull)
+	<-kept
+	cancelled.cancel()
+	if code := cancelled.exitCode(t); code != 130 || ledger.holds("running") != 0 || ledger.state("cancelled") != "cancelled" {
+		t.Fatalf("exit code = %d, row %s, %d holds", code, ledger.state("cancelled"), ledger.holds("running"))
+	}
+	// Someone takes the turn from the next one on the board: back in line.
+	job := startNext(t, client, "job", os.DevNull)
+	eventually(t, "it keeps the next turn", func() bool { return ledger.holds("running") == 1 })
+	ledger.change(func(l *fakeLedger) { l.rows[len(l.rows)-1].enter("cancelled", time.Now()) })
+	eventually(t, "it waits in the order booked", func() bool {
+		return strings.Contains(job.stderr.String(), "waiting for running: render (someone); queued: waiting (me)")
+	})
+	ledger.change(func(*fakeLedger) { render.enter("completed", time.Now()) })
+	if waiting.exitCode(t) != 0 || job.exitCode(t) != 0 {
+		t.Fatalf("a job failed:\n%s\n%s", waiting.stderr, job.stderr)
+	}
+}
+
+func TestResourcesRunNextAndMaxWaitNeedWait(t *testing.T) {
+	_, client := newFakeLedger(t)
+	for _, args := range [][]string{{"--next"}, {"--max-wait", "30m"}, {"--wait", "--max-wait", "30"}, {"--wait", "--max-wait", "0s"}} {
+		var stderr bytes.Buffer
+		args = append(args, "--host", "box", "--purpose", "p", "--", "true")
+		if code := runResourcesRun(args, client, &stderr); code != 2 || !strings.Contains(stderr.String(), "max-wait") {
+			t.Errorf("%v: code = %d\n%s", args, code, &stderr)
+		}
 	}
 }
 
