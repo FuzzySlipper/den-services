@@ -54,17 +54,18 @@
     "rusty-engine": {
       "origin": "https://github.com/FuzzySlipper/rusty-engine.git",
       "keep": ["target"],
+      "keep_max_gib": 150,
       "lanes": {
         "verify": {
           "command": ["./scripts/verify.sh"],
           "toolchains": ["rust", "rust-verify", "engine-linux"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable", "WGPU_BACKEND": "vulkan", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "CARGO_INCREMENTAL": "0", "WGPU_BACKEND": "vulkan", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
           "min_free_gib": 64
         },
         "verify-csharp": {
           "command": ["./scripts/verify-csharp.sh"],
           "toolchains": ["rust", "engine-linux", "dotnet10", "csharp-sdk"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable", "WGPU_BACKEND": "vulkan", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "CARGO_INCREMENTAL": "0", "WGPU_BACKEND": "vulkan", "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.json"},
           "min_free_gib": 64
         },
         "shader-matrix": {
@@ -76,13 +77,13 @@
         "rays": {
           "command": ["./scripts/run_tests.py", "--rays"],
           "toolchains": ["rust", "engine-linux", "ray-card"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable", "WGPU_BACKEND": "vulkan"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "CARGO_INCREMENTAL": "0", "WGPU_BACKEND": "vulkan"},
           "min_free_gib": 64
         },
         "pair": {
           "command": ["./scripts/build-and-test-csharp-release-pair.sh"],
           "toolchains": ["rust", "engine-linux", "dotnet10", "csharp-sdk", "engine-pair"],
-          "env": {"RUSTUP_TOOLCHAIN": "stable"},
+          "env": {"RUSTUP_TOOLCHAIN": "stable", "CARGO_INCREMENTAL": "0"},
           "min_free_gib": 64,
           "os": "ubuntu-26.04"
         }

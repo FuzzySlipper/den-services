@@ -291,7 +291,11 @@ the worker.
 
 Each worker uses `build_root/REPO/checkout` and runs one routed job at a time.
 It resets the checkout to the requested commit and removes generated files
-except the cache directories named in `keep` (Engine keeps `target/`).
+except the cache directories named in `keep` (Engine keeps `target/`). When
+these take more than the repository's `keep_max_gib` as a lane starts, the
+worker deletes them, and that lane builds from cold. Without it Engine's
+`target/` grew to 804 GiB in six weeks. Its lanes that build a new commit each
+time set `CARGO_INCREMENTAL=0`, which would only add to it.
 Put retained outputs in `DEN_BUILD_OUTPUT_DIR`, which points outside the
 checkout. The log streams to the caller and the command returns the lane's
 exit code. The Resources ledger shows the worker, repo, lane, commit, and

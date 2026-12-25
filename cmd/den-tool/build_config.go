@@ -43,9 +43,12 @@ type buildHost struct {
 }
 
 type buildRepository struct {
-	Origin string               `json:"origin"`
-	Keep   []string             `json:"keep"`
-	Lanes  map[string]buildLane `json:"lanes"`
+	Origin string   `json:"origin"`
+	Keep   []string `json:"keep"`
+	// KeepMaxGiB is what the kept directories may take together. A lane that
+	// finds more deletes them and builds from cold. 0 sets no limit.
+	KeepMaxGiB int                  `json:"keep_max_gib"`
+	Lanes      map[string]buildLane `json:"lanes"`
 }
 
 type buildLane struct {
@@ -121,6 +124,9 @@ func (c buildConfig) validate() error {
 			if !cachePath.MatchString(cache) || path.Clean(cache) != cache || cache == "." || cache == ".." || strings.HasPrefix(cache, "../") {
 				return fmt.Errorf("repository %s: invalid cache directory %q", name, cache)
 			}
+		}
+		if repository.KeepMaxGiB < 0 || repository.KeepMaxGiB > 0 && len(repository.Keep) == 0 {
+			return fmt.Errorf("repository %s: keep_max_gib needs directories in keep and must not be negative", name)
 		}
 		for lane, settings := range repository.Lanes {
 			if len(settings.Command) == 0 || settings.Command[0] == "" || settings.MinFreeGiB <= 0 {

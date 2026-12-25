@@ -141,7 +141,10 @@ func runBuildOnHost(ctx context.Context, job buildJob, worker buildHost, client 
 	// Keep SSH stdin open so the worker can stop the build if SSH disconnects.
 	// The lane itself has no stdin.
 	runID := randomID()
-	arguments := []string{job.repository.Origin, runID, strconv.Itoa(len(job.repository.Keep))}
+	arguments := []string{
+		job.repository.Origin, runID,
+		strconv.Itoa(job.repository.KeepMaxGiB), strconv.Itoa(len(job.repository.Keep)),
+	}
 	arguments = append(arguments, job.repository.Keep...)
 	arguments = append(arguments, job.settings.Command...)
 	argv := job.remoteArgv(worker, "run", arguments)

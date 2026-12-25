@@ -480,6 +480,7 @@ exit "$(cat status)"
 
 // A worker with push_from has no access to this machine, and one with
 // min_free_gib drops its checkouts instead of refusing lanes when space is low.
+// Any worker drops kept caches that outgrow keep_max_gib.
 func TestBuildPushesCommitAndClearsSmallWorker(t *testing.T) {
 	for _, name := range []string{"bash", "git", "flock"} {
 		if _, err := exec.LookPath(name); err != nil {
@@ -508,6 +509,13 @@ free=100
 if [[ -e "$BUILD_TEST_CACHE" ]]; then free=$(cat "$BUILD_TEST_FREE_GIB"); fi
 printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 `, 0o755)
+	keptKiB := filepath.Join(base, "kept-kib")
+	t.Setenv("BUILD_TEST_KEPT_KIB", keptKiB)
+	writeBuildTestFile(t, filepath.Join(bin, "du"), `#!/usr/bin/env bash
+if [[ ! -e "$BUILD_TEST_CACHE" ]]; then printf '0\ttotal\n'; exit 1; fi
+kib=$(cat "$BUILD_TEST_KEPT_KIB")
+printf '%s\ttarget\n%s\ttotal\n' "$kib" "$kib"
+`, 0o755)
 
 	projects := filepath.Join(base, "it's dev")
 	source := filepath.Join(projects, "sample")
@@ -518,7 +526,7 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 	buildTestGit(t, source, "commit", "-qm", "first", "--allow-empty")
 	job := buildJob{
 		repo: "sample", lane: "verify", ref: buildTestGit(t, source, "rev-parse", "HEAD"),
-		repository: buildRepository{Keep: []string{"target"}},
+		repository: buildRepository{Keep: []string{"target"}, KeepMaxGiB: 2},
 		settings: buildLane{
 			Command:    []string{"bash", "-c", "if [[ -d target ]]; then echo warm; else echo cold; fi; mkdir -p target; touch target/cache"},
 			MinFreeGiB: 64,
@@ -583,15 +591,17 @@ printf 'Avail\n%s\n' $((free * 1024 * 1024 * 1024))
 		t.Fatal(err)
 	}
 
-	for _, run := range []struct{ free, output string }{
-		{free: "100", output: "cold\n"},
-		{free: "20", output: "warm\n"},
-		{free: "19", output: "cold\n"},
+	for _, run := range []struct{ free, kept, output string }{
+		{free: "100", kept: "0", output: "cold\n"},
+		{free: "20", kept: "2097152", output: "warm\n"},
+		{free: "19", kept: "2097152", output: "cold\n"},
+		{free: "20", kept: "2097153", output: "cold\n"},
 	} {
 		writeBuildTestFile(t, freeGiB, run.free, 0o644)
+		writeBuildTestFile(t, keptKiB, run.kept, 0o644)
 		var stdout, stderr bytes.Buffer
 		if code := runBuild(t.Context(), job, config, "", false, client, &stdout, &stderr); code != 0 || stdout.String() != run.output {
-			t.Fatalf("with %s GiB free: exit %d, output %q, want %q. stderr: %s", run.free, code, stdout.String(), run.output, stderr.String())
+			t.Fatalf("with %s GiB free and %s KiB kept: exit %d, output %q, want %q. stderr: %s", run.free, run.kept, code, stdout.String(), run.output, stderr.String())
 		}
 	}
 	if _, err := os.Stat(unmanaged); err != nil {

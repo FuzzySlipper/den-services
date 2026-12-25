@@ -77,12 +77,13 @@ if [[ "$mode" == probe ]]; then
 fi
 
 run_build() {
-    local origin=$1 run_id=$2 keep_count=$3
-    shift 3
-    local checkout="$root/$repo/checkout" i
-    local -a keep=()
+    local origin=$1 run_id=$2 keep_max_gib=$3 keep_count=$4
+    shift 4
+    local checkout="$root/$repo/checkout" i kept_kib
+    local -a keep=() caches=()
     for ((i = 0; i < keep_count; i++)); do
         keep+=(-e "/$1/")
+        caches+=("$1")
         shift
     done
 
@@ -103,6 +104,15 @@ run_build() {
     fi
     [[ "$(git cat-file -t "$ref")" == commit ]] || fail "$ref is not a commit SHA"
     git checkout --detach --force -q "$ref"
+    if ((keep_max_gib > 0)); then
+        # du fails when a cache is not there yet, and still prints the total.
+        kept_kib=$(du -skc -- "${caches[@]}" 2>/dev/null | tail -n 1 | cut -f 1) || true
+        if ((kept_kib > keep_max_gib * 1024 * 1024)); then
+            printf 'den-build: the kept caches take %s GiB, more than %s. Deleting them.\n' \
+                "$((kept_kib / 1024 / 1024))" "$keep_max_gib" >&2
+            keep=()
+        fi
+    fi
     git clean -q -ffdx "${keep[@]}"
 
     export DEN_BUILD_OUTPUT_DIR="$root/$repo/outputs/$run_id"
