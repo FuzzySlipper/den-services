@@ -131,7 +131,7 @@ on conflict (key) do update set value = excluded.value`, key, value)
 
 // Hosts
 
-const hostColumns = `host_id, name, role, access, address, note, position, telemetry, error, attempted_at, sampled_at,
+const hostColumns = `host_id, name, role, access, address, note, position, rented, telemetry, error, attempted_at, sampled_at,
     received_at, apps, apps_checked_at, created_at, updated_at`
 
 func (t *Tx) PutHost(host *Host) error {
@@ -144,12 +144,12 @@ func (t *Tx) PutHost(host *Host) error {
 		telemetry = sql.NullString{String: string(host.Telemetry), Valid: true}
 	}
 	_, err = t.tx.ExecContext(t.ctx, `insert into hosts (`+hostColumns+`)
-values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 on conflict (host_id) do update set name = excluded.name, role = excluded.role, access = excluded.access, address = excluded.address,
-    note = excluded.note, position = excluded.position, telemetry = excluded.telemetry, error = excluded.error,
+    note = excluded.note, position = excluded.position, rented = excluded.rented, telemetry = excluded.telemetry, error = excluded.error,
     attempted_at = excluded.attempted_at, sampled_at = excluded.sampled_at, received_at = excluded.received_at,
     apps = excluded.apps, apps_checked_at = excluded.apps_checked_at, updated_at = excluded.updated_at`,
-		host.ID, host.Name, host.Role, host.Access, host.Address, host.Note, host.Position, telemetry, optionalString(host.Error),
+		host.ID, host.Name, host.Role, host.Access, host.Address, host.Note, host.Position, boolInt(host.Rented), telemetry, optionalString(host.Error),
 		formatOptionalTime(host.AttemptedAt), formatOptionalTime(host.SampledAt), formatOptionalTime(host.ReceivedAt),
 		string(apps), formatOptionalTime(host.AppsCheckedAt), formatTime(host.CreatedAt), formatTime(host.UpdatedAt))
 	if err != nil {
@@ -167,8 +167,20 @@ func (t *Tx) Host(id string) (*Host, error) {
 	return hosts[0], nil
 }
 
+// Hosts lists our own machines first, then the rented ones.
 func (t *Tx) Hosts() ([]*Host, error) {
-	return t.queryHosts(`select ` + hostColumns + ` from hosts order by position, host_id`)
+	return t.queryHosts(`select ` + hostColumns + ` from hosts order by rented, position, host_id`)
+}
+
+func (t *Tx) RentedHosts() ([]*Host, error) {
+	return t.queryHosts(`select ` + hostColumns + ` from hosts where rented = 1 order by host_id`)
+}
+
+func (t *Tx) DeleteHost(id string) error {
+	if _, err := t.tx.ExecContext(t.ctx, `delete from hosts where host_id = ?`, id); err != nil {
+		return fmt.Errorf("deleting host %s: %w", id, err)
+	}
+	return nil
 }
 
 func (t *Tx) queryHosts(query string, args ...any) ([]*Host, error) {
@@ -182,7 +194,7 @@ func (t *Tx) queryHosts(query string, args ...any) ([]*Host, error) {
 		var host Host
 		var telemetry, hostError, attemptedAt, sampledAt, receivedAt, appsCheckedAt sql.NullString
 		var apps, createdAt, updatedAt string
-		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Address, &host.Note, &host.Position, &telemetry,
+		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Address, &host.Note, &host.Position, &host.Rented, &telemetry,
 			&hostError, &attemptedAt, &sampledAt, &receivedAt, &apps, &appsCheckedAt, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scanning host: %w", err)
 		}
@@ -228,6 +240,13 @@ on conflict (resource_id) do update set host_id = excluded.host_id, name = exclu
 		formatOptionalTime(r.PathCheckedAt))
 	if err != nil {
 		return fmt.Errorf("saving resource %s: %w", r.ID, err)
+	}
+	return nil
+}
+
+func (t *Tx) DeleteResource(id string) error {
+	if _, err := t.tx.ExecContext(t.ctx, `delete from resources where resource_id = ?`, id); err != nil {
+		return fmt.Errorf("deleting resource %s: %w", id, err)
 	}
 	return nil
 }

@@ -35,7 +35,7 @@ func newTestService(t *testing.T) (*Service, *fakeClock) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	clock := &fakeClock{now: utc("2026-10-29T20:00:00Z")}
-	service := NewService(store, clock.Now, 90*time.Second, http.DefaultClient)
+	service := NewService(store, clock.Now, 90*time.Second, 2*time.Hour, http.DefaultClient)
 	ctx := context.Background()
 	for i, id := range []string{"den-m5", "den-nimo"} {
 		if _, err := service.RegisterHost(ctx, id, RegisterHostRequest{Name: id, Position: i}); err != nil {
@@ -365,4 +365,148 @@ func TestImportBoardCopiesLegacyRowsOnce(t *testing.T) {
 func jsonNumber(at time.Time) string {
 	encoded, _ := json.Marshal(float64(at.UnixNano()) / 1e9)
 	return string(encoded)
+}
+
+func hostIDs(t *testing.T, service *Service) string {
+	t.Helper()
+	state, err := service.State(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(state.Hosts))
+	for _, host := range state.Hosts {
+		ids = append(ids, host.ID)
+	}
+	return strings.Join(ids, ",")
+}
+
+func sample(t *testing.T, service *Service, id string, at time.Time) {
+	t.Helper()
+	body := json.RawMessage(`{"sampled_at":` + jsonNumber(at) + `}`)
+	if err := service.ReportTelemetry(context.Background(), id, TelemetryRequest{Telemetry: body}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveHostKeepsFinishedWorkAndCancelsTheRest(t *testing.T) {
+	service, clock := newTestService(t)
+	ctx := context.Background()
+	if _, err := service.RegisterHost(ctx, "box", RegisterHostRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	done, err := service.ReportWork(ctx, WorkReportRequest{Host: "box", Title: "done", State: "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := service.ReportWork(ctx, WorkReportRequest{Host: "box", Title: "open", Note: "step 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := service.RemoveHost(ctx, "box", RemoveHostRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed.StillReported || len(removed.CancelledWork) != 1 || removed.CancelledWork[0] != open.ID {
+		t.Fatalf("removed = %+v", removed)
+	}
+	if got := hostIDs(t, service); got != "den-m5,den-nimo" {
+		t.Fatalf("hosts = %s", got)
+	}
+	kept, err := service.Work(ctx, done.ID)
+	if err != nil || kept.State != "completed" {
+		t.Fatalf("finished work = %+v, %v", kept, err)
+	}
+	clock.Advance(time.Second)
+	// A late heartbeat of the job must not revive its row.
+	late, err := service.UpdateWork(ctx, open.ID, WorkUpdateRequest{})
+	if err != nil || late.State != "cancelled" || late.EndedAt == nil || !strings.HasPrefix(late.Note, "step 2 The machine was removed") {
+		t.Fatalf("open work = %+v, %v", late, err)
+	}
+	_, err = service.RemoveHost(ctx, "box", RemoveHostRequest{})
+	wantCode(t, err, "host_not_found")
+}
+
+func TestRemoveHostSaysWhenItIsStillReported(t *testing.T) {
+	service, clock := newTestService(t)
+	ctx := context.Background()
+	for _, quietFor := range []time.Duration{10 * time.Second, time.Hour} {
+		if _, err := service.RegisterHost(ctx, "box", RegisterHostRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(20 * time.Second)
+		sample(t, service, "box", clock.Now())
+		clock.Advance(quietFor)
+		removed, err := service.RemoveHost(ctx, "box", RemoveHostRequest{})
+		if err != nil || removed.StillReported != (quietFor < 90*time.Second) {
+			t.Fatalf("quiet for %s: %+v, %v", quietFor, removed, err)
+		}
+	}
+}
+
+func TestRemoveHostGuardsTheDirectory(t *testing.T) {
+	service, _ := newTestService(t)
+	ctx := context.Background()
+	_, err := service.RemoveHost(ctx, "den-m5", RemoveHostRequest{})
+	wantCode(t, err, "host_has_resources")
+	if _, err := service.Resource(ctx, "m5-comfy"); err != nil || hostIDs(t, service) != "den-m5,den-nimo" {
+		t.Fatalf("a refused removal changed something: %v", err)
+	}
+	removed, err := service.RemoveHost(ctx, "den-m5", RemoveHostRequest{WithResources: true})
+	if err != nil || len(removed.RemovedResources) != 1 || hostIDs(t, service) != "den-nimo" {
+		t.Fatalf("removed = %+v, %v", removed, err)
+	}
+	_, err = service.Resource(ctx, "m5-comfy")
+	wantCode(t, err, "resource_not_found")
+}
+
+func TestRentedHostLeavesAfterItsLastSample(t *testing.T) {
+	service, clock := newTestService(t)
+	ctx := context.Background()
+	sample(t, service, "den-m5", clock.Now())
+	if _, err := service.RegisterHost(ctx, "rented-a", RegisterHostRequest{Rented: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.UpsertResource(ctx, ResourceRequest{ID: "rented-cache", Host: ptr("rented-a"), Name: ptr("Cache"), Path: ptr("/cache")}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(90 * time.Minute)
+	sample(t, service, "rented-a", clock.Now().Add(-3*time.Hour)) // its clock is wrong
+	open, err := service.ReportWork(ctx, WorkReportRequest{Host: "rented-a", Title: "build", TTLSeconds: ptr(9000.0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Failed probes and registrations that leave the mark out are no samples.
+	clock.Advance(119 * time.Minute)
+	if err := service.ReportTelemetry(ctx, "rented-a", TelemetryRequest{Error: ptr("no route")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RegisterHost(ctx, "rented-a", RegisterHostRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostIDs(t, service); got != "den-m5,den-nimo,rented-a" {
+		t.Fatalf("before the limit: %s", got)
+	}
+	clock.Advance(2 * time.Minute)
+	if got := hostIDs(t, service); got != "den-m5,den-nimo,rented-a" {
+		t.Fatalf("a job that still counts keeps the host: %s", got)
+	}
+	clock.Advance(30 * time.Minute)
+	if got := hostIDs(t, service); got != "den-m5,den-nimo" {
+		t.Fatalf("after the limit: %s", got)
+	}
+	if work, err := service.Work(ctx, open.ID); err != nil || work.State != "cancelled" {
+		t.Fatalf("open work = %+v, %v", work, err)
+	}
+	_, err = service.Resource(ctx, "rented-cache")
+	wantCode(t, err, "resource_not_found")
+	// Our own machines stay, however long they are off.
+	clock.Advance(30 * 24 * time.Hour)
+	if got := hostIDs(t, service); got != "den-m5,den-nimo" {
+		t.Fatalf("own machines after a month: %s", got)
+	}
+	// The same name rented again starts anew.
+	again, err := service.RegisterHost(ctx, "rented-a", RegisterHostRequest{Rented: ptr(true), Position: -1})
+	if err != nil || !again.Rented || hostIDs(t, service) != "den-m5,den-nimo,rented-a" {
+		t.Fatalf("rented again = %+v, %v, %s", again, err, hostIDs(t, service))
+	}
 }

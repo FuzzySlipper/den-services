@@ -25,6 +25,7 @@ var (
 	ErrHostNotFound     = errors.New("host not found")     //nolint:gochecknoglobals
 	ErrResourceNotFound = errors.New("resource not found") //nolint:gochecknoglobals
 	ErrWorkNotFound     = errors.New("work not found")     //nolint:gochecknoglobals
+	ErrHostHasResources = errors.New("host has resources") //nolint:gochecknoglobals
 	idPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]*$`)
 )
 
@@ -110,6 +111,8 @@ type Host struct {
 	Address  string
 	Note     string
 	Position int
+	// Rented marks a machine that leaves the list by itself once it is over.
+	Rented bool
 	// Telemetry is the newest accepted probe snapshot, kept as sent.
 	Telemetry     json.RawMessage
 	Error         string
@@ -120,6 +123,26 @@ type Host struct {
 	AppsCheckedAt *time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+// RentalOver reports whether a rented machine has given no sample for ttl. A
+// machine that never gave one counts from its registration. ReceivedAt is this
+// service's clock, so a wrong clock on the machine does not end its rental.
+func (h *Host) RentalOver(now time.Time, ttl time.Duration) bool {
+	if !h.Rented {
+		return false
+	}
+	last := h.CreatedAt
+	if after(h.ReceivedAt, last) {
+		last = *h.ReceivedAt
+	}
+	return now.Sub(last) > ttl
+}
+
+// ReportedRecently reports whether something still reports the host: a write
+// after its first registration that is younger than window.
+func (h *Host) ReportedRecently(now time.Time, window time.Duration) bool {
+	return h.UpdatedAt.After(h.CreatedAt) && now.Sub(h.UpdatedAt) <= window
 }
 
 type App struct {

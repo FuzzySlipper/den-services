@@ -11,6 +11,7 @@ import (
 type ResourcesUseCases interface {
 	State(ctx context.Context, workLimit int) (StateResponse, error)
 	RegisterHost(ctx context.Context, id string, request RegisterHostRequest) (HostResponse, error)
+	RemoveHost(ctx context.Context, id string, request RemoveHostRequest) (RemoveHostResponse, error)
 	ReportTelemetry(ctx context.Context, id string, request TelemetryRequest) error
 	ReportApps(ctx context.Context, id string, request AppsRequest) error
 	UnloadModel(ctx context.Context, hostID string, appName string, request UnloadModelRequest) error
@@ -31,6 +32,7 @@ func NewHandler(service ResourcesUseCases) *Handler { return &Handler{service: s
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/resources/state", h.state)
 	mux.HandleFunc("PUT /v1/resources/hosts/{host_id}", h.registerHost)
+	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/remove", h.removeHost)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/telemetry", h.telemetry)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps", h.apps)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps/{app_name}/unload", h.unloadModel)
@@ -58,6 +60,15 @@ func (h *Handler) registerHost(w http.ResponseWriter, r *http.Request) {
 	if decode(w, r, &request) {
 		respond(w, func() (HostResponse, error) {
 			return h.service.RegisterHost(r.Context(), r.PathValue("host_id"), request)
+		})
+	}
+}
+
+func (h *Handler) removeHost(w http.ResponseWriter, r *http.Request) {
+	var request RemoveHostRequest
+	if decode(w, r, &request) {
+		respond(w, func() (RemoveHostResponse, error) {
+			return h.service.RemoveHost(r.Context(), r.PathValue("host_id"), request)
 		})
 	}
 }

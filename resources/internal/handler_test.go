@@ -77,3 +77,24 @@ func TestHTTPCheckInLifecycle(t *testing.T) {
 		t.Fatalf("state = %+v", state)
 	}
 }
+
+func TestHTTPRemoveHost(t *testing.T) {
+	service, _ := newTestService(t)
+	mux := http.NewServeMux()
+	NewHandler(service).RegisterRoutes(mux)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	base := server.URL + "/v1/resources"
+	var added HostResponse
+	call(t, http.MethodPut, base+"/hosts/box", `{"rented":true}`, http.StatusOK, &added)
+	if !added.Rented {
+		t.Fatalf("added = %+v", added)
+	}
+	var removed RemoveHostResponse
+	call(t, http.MethodPost, base+"/hosts/box/remove", `{}`, http.StatusOK, &removed)
+	if removed.ID != "box" || removed.CancelledWork == nil || removed.RemovedResources == nil {
+		t.Fatalf("removed = %+v", removed)
+	}
+	call(t, http.MethodPost, base+"/hosts/box/remove", `{}`, http.StatusNotFound, nil)
+	call(t, http.MethodPost, base+"/hosts/den-m5/remove", `{}`, http.StatusConflict, nil)
+}

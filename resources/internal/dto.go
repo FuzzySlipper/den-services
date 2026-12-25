@@ -13,6 +13,24 @@ type RegisterHostRequest struct {
 	Address  *string `json:"address"`
 	Note     string  `json:"note"`
 	Position int     `json:"position"`
+	// Rented left out keeps the stored mark.
+	Rented *bool `json:"rented"`
+}
+
+// RemoveHostRequest is the body of POST /v1/resources/hosts/{host_id}/remove.
+type RemoveHostRequest struct {
+	// WithResources also removes the host's directory entries.
+	WithResources bool `json:"with_resources"`
+}
+
+// RemoveHostResponse says what went with the host. StillReported warns that a
+// collector or reporter wrote the host just now and would add it again.
+type RemoveHostResponse struct {
+	ID               string    `json:"id"`
+	StillReported    bool      `json:"still_reported"`
+	LastReportAt     time.Time `json:"last_report_at"`
+	CancelledWork    []string  `json:"cancelled_work"`
+	RemovedResources []string  `json:"removed_resources"`
 }
 
 // TelemetryRequest is a probe snapshot or the reason collection failed.
@@ -79,6 +97,7 @@ type HostResponse struct {
 	Address       string          `json:"address"`
 	Note          string          `json:"note"`
 	Position      int             `json:"position"`
+	Rented        bool            `json:"rented"`
 	Status        string          `json:"status"`
 	Stale         bool            `json:"stale"`
 	Error         *string         `json:"error"`

@@ -14,17 +14,57 @@ import (
 	"github.com/google/uuid"
 )
 
-const pollSecondsSetting = "poll_seconds"
+const (
+	pollSecondsSetting = "poll_seconds"
+	hostRemovedNote    = "The machine was removed from the list."
+)
 
 type Service struct {
-	store      *Store
-	now        func() time.Time
-	staleAfter time.Duration
-	lemonade   *http.Client
+	store         *Store
+	now           func() time.Time
+	staleAfter    time.Duration
+	rentedHostTTL time.Duration
+	lemonade      *http.Client
 }
 
-func NewService(store *Store, now func() time.Time, staleAfter time.Duration, lemonade *http.Client) *Service {
-	return &Service{store: store, now: now, staleAfter: staleAfter, lemonade: lemonade}
+func NewService(store *Store, now func() time.Time, staleAfter time.Duration, rentedHostTTL time.Duration, lemonade *http.Client) *Service {
+	return &Service{store: store, now: now, staleAfter: staleAfter, rentedHostTTL: rentedHostTTL, lemonade: lemonade}
+}
+
+// inTx runs one request in a transaction. It first drops the rented machines
+// whose rental is over, so no request sees one.
+func (s *Service) inTx(ctx context.Context, work func(tx *Tx) error) error {
+	return s.store.InTx(ctx, func(tx *Tx) error {
+		if err := s.dropFinishedRentals(tx); err != nil {
+			return err
+		}
+		return work(tx)
+	})
+}
+
+func (s *Service) dropFinishedRentals(tx *Tx) error {
+	now := s.now().UTC()
+	hosts, err := tx.RentedHosts()
+	if err != nil {
+		return err
+	}
+	for _, host := range hosts {
+		if !host.RentalOver(now, s.rentedHostTTL) {
+			continue
+		}
+		active, err := tx.ListWork(WorkFilter{ActiveOnly: true, Host: host.ID})
+		if err != nil {
+			return err
+		}
+		// A job that still renews its row runs there, even without samples.
+		if slices.ContainsFunc(active, func(w *Work) bool { return !w.Stale(now) }) {
+			continue
+		}
+		if _, _, err := removeHost(tx, host.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Hosts
@@ -35,7 +75,7 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 	}
 	now := s.now().UTC()
 	var saved *Host
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		host, err := tx.Host(id)
 		if err != nil {
 			return err
@@ -48,6 +88,9 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 		if request.Address != nil {
 			host.Address = *request.Address
 		}
+		if request.Rented != nil {
+			host.Rented = *request.Rented
+		}
 		host.UpdatedAt = now
 		saved = host
 		return tx.PutHost(host)
@@ -56,6 +99,76 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 		return HostResponse{}, err
 	}
 	return s.hostResponse(saved, nil, now), nil
+}
+
+// RemoveHost takes a machine off the list. Its finished work stays in the
+// ledger and its queued or running work is cancelled. Directory entries are
+// written by hand, so our own machines keep them unless the caller says so.
+func (s *Service) RemoveHost(ctx context.Context, id string, request RemoveHostRequest) (RemoveHostResponse, error) {
+	now := s.now().UTC()
+	var response RemoveHostResponse
+	err := s.inTx(ctx, func(tx *Tx) error {
+		host, err := requireHost(tx, id)
+		if err != nil {
+			return err
+		}
+		if !host.Rented && !request.WithResources {
+			found, err := tx.Resources(id)
+			if err != nil {
+				return err
+			}
+			if len(found) > 0 {
+				return hostHasResources(id, found)
+			}
+		}
+		cancelled, removed, err := removeHost(tx, id, now)
+		response = RemoveHostResponse{
+			ID: id, StillReported: host.ReportedRecently(now, s.staleAfter), LastReportAt: host.UpdatedAt,
+			CancelledWork: cancelled, RemovedResources: removed,
+		}
+		return err
+	})
+	return response, err
+}
+
+// removeHost deletes the host and its directory entries and cancels its open
+// work. It returns the IDs of the cancelled rows and of the deleted entries.
+func removeHost(tx *Tx, id string, now time.Time) (cancelled []string, removed []string, err error) {
+	cancelled, removed = []string{}, []string{}
+	active, err := tx.ListWork(WorkFilter{ActiveOnly: true, Host: id})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, work := range active {
+		applyWorkState(work, WorkCancelled, now)
+		work.Note = strings.TrimSpace(work.Note + " " + hostRemovedNote)
+		if err := tx.PutWork(work); err != nil {
+			return nil, nil, err
+		}
+		cancelled = append(cancelled, work.ID)
+	}
+	found, err := tx.Resources(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, resource := range found {
+		if err := tx.DeleteResource(resource.ID); err != nil {
+			return nil, nil, err
+		}
+		removed = append(removed, resource.ID)
+	}
+	return cancelled, removed, tx.DeleteHost(id)
+}
+
+func hostHasResources(id string, found []*Resource) error {
+	ids := make([]string, 0, len(found))
+	for _, resource := range found {
+		ids = append(ids, resource.ID)
+	}
+	return &ServiceError{
+		err:  fmt.Errorf("%w: %s is named by %s; removing it deletes them too, so say so with with_resources", ErrHostHasResources, id, strings.Join(ids, ", ")),
+		code: "host_has_resources", status: http.StatusConflict,
+	}
 }
 
 // ReportTelemetry records a probe snapshot, or a failed attempt that keeps the
@@ -73,7 +186,7 @@ func (s *Service) ReportTelemetry(ctx context.Context, id string, request Teleme
 		}
 	}
 	now := s.now().UTC()
-	return s.store.InTx(ctx, func(tx *Tx) error {
+	return s.inTx(ctx, func(tx *Tx) error {
 		host, err := requireHost(tx, id)
 		if err != nil {
 			return err
@@ -140,7 +253,7 @@ func (s *Service) ReportApps(ctx context.Context, id string, request AppsRequest
 			app.Error = &trimmed
 		}
 	}
-	return s.store.InTx(ctx, func(tx *Tx) error {
+	return s.inTx(ctx, func(tx *Tx) error {
 		host, err := requireHost(tx, id)
 		if err != nil {
 			return err
@@ -184,7 +297,7 @@ func (s *Service) PutSettings(ctx context.Context, request SettingsRequest) erro
 	if request.PollSeconds < 1 || request.PollSeconds > 3600 {
 		return validationFailed("poll_seconds must be between 1 and 3600")
 	}
-	return s.store.InTx(ctx, func(tx *Tx) error {
+	return s.inTx(ctx, func(tx *Tx) error {
 		return tx.PutSetting(pollSecondsSetting, strconv.Itoa(request.PollSeconds))
 	})
 }
@@ -199,7 +312,7 @@ func (s *Service) UpsertResource(ctx context.Context, request ResourceRequest) (
 	}
 	now := s.now().UTC()
 	var saved *Resource
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		resource, err := tx.Resource(request.ID)
 		if err != nil {
 			return err
@@ -256,7 +369,7 @@ func applyResourceFields(r *Resource, request ResourceRequest) {
 
 func (s *Service) Resources(ctx context.Context) ([]ResourceResponse, error) {
 	var found []*Resource
-	err := s.store.InTx(ctx, func(tx *Tx) (err error) {
+	err := s.inTx(ctx, func(tx *Tx) (err error) {
 		found, err = tx.Resources("")
 		return err
 	})
@@ -265,7 +378,7 @@ func (s *Service) Resources(ctx context.Context) ([]ResourceResponse, error) {
 
 func (s *Service) Resource(ctx context.Context, id string) (ResourceResponse, error) {
 	var found *Resource
-	err := s.store.InTx(ctx, func(tx *Tx) (err error) {
+	err := s.inTx(ctx, func(tx *Tx) (err error) {
 		found, err = tx.Resource(id)
 		return err
 	})
@@ -306,7 +419,7 @@ func (s *Service) ReportWork(ctx context.Context, request WorkReportRequest) (Wo
 		observed = request.ObservedAt.UTC()
 	}
 	var receipt WorkReceipt
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		if _, err := requireHost(tx, request.Host); err != nil {
 			return err
 		}
@@ -375,7 +488,7 @@ func (s *Service) UpdateWork(ctx context.Context, id string, request WorkUpdateR
 		observed = request.ObservedAt.UTC()
 	}
 	var result WorkResponse
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		work, err := tx.Work(id)
 		if err != nil {
 			return err
@@ -449,7 +562,7 @@ func touchResources(tx *Tx, work *Work) error {
 func (s *Service) ListWork(ctx context.Context, filter WorkFilter) ([]WorkResponse, error) {
 	now := s.now().UTC()
 	var found []*Work
-	err := s.store.InTx(ctx, func(tx *Tx) (err error) {
+	err := s.inTx(ctx, func(tx *Tx) (err error) {
 		found, err = tx.ListWork(filter)
 		return err
 	})
@@ -458,7 +571,7 @@ func (s *Service) ListWork(ctx context.Context, filter WorkFilter) ([]WorkRespon
 
 func (s *Service) Work(ctx context.Context, id string) (WorkResponse, error) {
 	var found *Work
-	err := s.store.InTx(ctx, func(tx *Tx) (err error) {
+	err := s.inTx(ctx, func(tx *Tx) (err error) {
 		found, err = tx.Work(id)
 		return err
 	})
@@ -479,7 +592,7 @@ func (s *Service) State(ctx context.Context, workLimit int) (StateResponse, erro
 	var found []*Resource
 	var work []*Work
 	pollSeconds := DefaultPollSeconds
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		var err error
 		if hosts, err = tx.Hosts(); err != nil {
 			return err
@@ -568,6 +681,7 @@ func (s *Service) hostResponse(host *Host, work []*Work, now time.Time) HostResp
 	}
 	return HostResponse{
 		ID: host.ID, Name: host.Name, Role: host.Role, Access: host.Access, Address: host.Address, Note: host.Note, Position: host.Position,
+		Rented: host.Rented,
 		Status: string(status), Stale: stale, Error: hostError, AttemptedAt: host.AttemptedAt,
 		SampledAt: host.SampledAt, ReceivedAt: host.ReceivedAt, Telemetry: telemetry, Apps: apps,
 		AppsCheckedAt: host.AppsCheckedAt,

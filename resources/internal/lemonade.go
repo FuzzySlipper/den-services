@@ -20,7 +20,7 @@ func (s *Service) UnloadModel(ctx context.Context, hostID, appName string, reque
 		return validationFailed("model_name is required")
 	}
 	var target string
-	err := s.store.InTx(ctx, func(tx *Tx) error {
+	err := s.inTx(ctx, func(tx *Tx) error {
 		host, err := requireHost(tx, hostID)
 		if err != nil {
 			return err

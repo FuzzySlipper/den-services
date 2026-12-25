@@ -27,6 +27,7 @@ Conventions:
 - Errors use the den-services envelope `{"error":{"code","message"}}`. Codes:
   - 400 `validation_failed`;
   - 404 `host_not_found`, `app_not_found`, `resource_not_found`, `work_not_found`;
+  - 409 `host_has_resources` when a removal would delete directory entries;
   - 502 `lemonade_error` when the selected server cannot complete or confirm an unload.
 - IDs are 1–128 characters of letters, digits and `._:@-`, starting with a
   letter or digit. A work row's `id` is assigned by the service.
@@ -61,7 +62,7 @@ The `counts` fields are as follows:
 ```json
 {
   "id": "den-m5", "name": "den-m5", "role": "Strix Halo · ComfyUI, training",
-  "access": "ssh den-m5", "address": "192.168.1.24", "note": "…", "position": 2,
+  "access": "ssh den-m5", "address": "192.168.1.24", "note": "…", "position": 2, "rented": false,
   "status": "working",
   "stale": false,
   "error": null,
@@ -81,7 +82,11 @@ The `counts` fields are as follows:
 - `stale` is true when `sampled_at` is older than `stale_after_seconds`.
 - `error` is the last collection failure, or `null`. The last good
   `telemetry` stays visible beside it.
-- Hosts are ordered by `position`, then `id`.
+- Hosts are ordered by `position`, then `id`, with rented machines last.
+- `rented` marks a machine that leaves the list by itself when it has given no
+  sample for `rented_host_ttl` (2h), counted from its registration if it never
+  gave one. A queued or running report that has not expired keeps it. It goes as
+  if removed with `with_resources`.
 
 **App** (one probe of a native queue or HTTP health):
 
@@ -224,11 +229,27 @@ next collector probe reports the resulting model state. Unload may affect
 other clients using the model. This action is synchronous and never persisted
 as work to be replayed.
 
+### `POST /v1/resources/hosts/{host_id}/remove`
+
+`{"with_resources": false}` takes a machine off the list. Its finished work
+stays in the ledger; queued and running work becomes `cancelled`. Its directory
+entries are deleted with it. For a host that is not rented and has entries, that
+needs `"with_resources": true`; without it the request is refused with
+`host_has_resources` and nothing changes.
+
+```json
+{"id": "rented-a", "still_reported": false, "last_report_at": "…",
+ "cancelled_work": ["6f0c…"], "removed_resources": []}
+```
+
+`still_reported` is true when something wrote the host after its registration
+and within the last `stale_after_seconds`. Such a reporter can add it again.
+
 ### Host collection (den-tool resources collect)
 
 | Route | Body |
 |---|---|
-| `PUT /v1/resources/hosts/{id}` | `{"name","role","access","address","note","position"}`. Registers or updates a host, and keeps its telemetry. An omitted address retains the prior value |
+| `PUT /v1/resources/hosts/{id}` | `{"name","role","access","address","note","position","rented"}`. Registers or updates a host, and keeps its telemetry. An omitted `address` or `rented` retains the prior value |
 | `POST /v1/resources/hosts/{id}/telemetry` | `{"telemetry": {…}}` or `{"error": "…"}`. A snapshot also updates `path_present` and observed activity for that host's resources |
 | `POST /v1/resources/hosts/{id}/apps` | `{"apps": [App without checked_at/stale]}`. Each named resource must belong to this host, or the report is refused. Running comfy apps mark their `resources` as observed |
 | `PUT /v1/resources/settings` | `{"poll_seconds": 20}`. Lets the collector publish its cadence for display |
