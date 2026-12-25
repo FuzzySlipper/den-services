@@ -42,6 +42,13 @@ Claims are advisory: they warn about overlaps and never grant exclusivity.
                                 an application's report for its own job
   heartbeat ID [--note N]       renew a check-in
   check-out ID [--state completed|failed|cancelled] [--note N]
+  add-host ID [--rented] [--name N] [--role R] [--access A] [--address IP]
+            [--note N]          list a machine the collector does not probe.
+                                --rented: it leaves the list by itself after
+                                its last sample (2h, set in the service)
+  remove-host ID [--with-resources]
+                                take a machine off the list; finished work
+                                stays in the ledger, open work is cancelled
   report-host HOST FILE         push a telemetry snapshot (probe schema)
   collect [--config FILE] [--once] [--dry-run]
                                 the den-agents collector (see docs/resources-operations.md)
@@ -277,6 +284,30 @@ func resourcesCommand(ctx context.Context, client *ResourcesClient, command stri
 			return nil, usagef("heartbeat takes no --state; use check-out")
 		}
 		return postJSON(ctx, client, resourcesPath("work", flags.positional[0]), update)
+	case "add-host":
+		flags, err := parseResourcesFlags(args, map[string]bool{
+			"name": true, "role": true, "access": true, "address": true, "note": true,
+		}, map[string]bool{"rented": true})
+		if err != nil {
+			return nil, usagef("%v", err)
+		}
+		if len(flags.positional) != 1 {
+			return nil, usagef("add-host takes one host ID")
+		}
+		return addResourcesHost(ctx, client, flags.positional[0], flags)
+	case "remove-host":
+		flags, err := parseResourcesFlags(args, nil, map[string]bool{"with-resources": true})
+		if err != nil {
+			return nil, usagef("%v", err)
+		}
+		if len(flags.positional) != 1 {
+			return nil, usagef("remove-host takes one host ID")
+		}
+		body, err := removeResourcesHost(ctx, client, flags.positional[0], flags.has("with-resources"))
+		if err != nil || jsonOutput {
+			return body, err
+		}
+		return nil, printRemovedHost(stdout, body)
 	case "report-host":
 		if len(args) != 2 {
 			return nil, usagef("report-host takes HOST and a telemetry JSON file")
@@ -289,6 +320,71 @@ func resourcesCommand(ctx context.Context, client *ResourcesClient, command stri
 	default:
 		return nil, usagef("unknown command %q", command)
 	}
+}
+
+// addedHostPosition lists a host added by hand after the collector's own.
+const addedHostPosition = 100
+
+// addResourcesHost lists a new machine. It refuses a listed one, whose name,
+// role and note it would overwrite.
+func addResourcesHost(ctx context.Context, client *ResourcesClient, id string, flags resourcesFlags) ([]byte, error) {
+	body, err := client.Do(ctx, http.MethodGet, resourcesPath("state")+"?work_limit=1", nil)
+	if err != nil {
+		return nil, err
+	}
+	var state resourcesState
+	if err := json.Unmarshal(body, &state); err != nil {
+		return nil, fmt.Errorf("decode resources state: %w", err)
+	}
+	for _, host := range state.Hosts {
+		if host.ID == id {
+			return nil, fmt.Errorf("%s is already listed; remove-host %s takes it off first", id, id)
+		}
+	}
+	request, err := json.Marshal(map[string]any{
+		"name": flags.get("name", id), "role": flags.get("role", ""), "access": flags.get("access", ""),
+		"address": flags.get("address", ""), "note": flags.get("note", ""), "position": addedHostPosition,
+		"rented": flags.has("rented"),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(ctx, http.MethodPut, resourcesPath("hosts", id), request)
+}
+
+func removeResourcesHost(ctx context.Context, client *ResourcesClient, id string, withResources bool) ([]byte, error) {
+	body, err := postJSON(ctx, client, resourcesPath("hosts", id, "remove"), map[string]any{"with_resources": withResources})
+	var refused *ResourcesHTTPError
+	if errors.As(err, &refused) && refused.StatusCode == http.StatusConflict {
+		return nil, fmt.Errorf("%w (here: --with-resources)", err)
+	}
+	return body, err
+}
+
+func printRemovedHost(w io.Writer, body []byte) error {
+	var removed struct {
+		ID               string    `json:"id"`
+		StillReported    bool      `json:"still_reported"`
+		LastReportAt     time.Time `json:"last_report_at"`
+		CancelledWork    []string  `json:"cancelled_work"`
+		RemovedResources []string  `json:"removed_resources"`
+	}
+	if err := json.Unmarshal(body, &removed); err != nil {
+		return fmt.Errorf("decode the removal: %w", err)
+	}
+	_, _ = fmt.Fprintf(w, "removed %s\n", removed.ID)
+	if len(removed.CancelledWork) > 0 {
+		_, _ = fmt.Fprintf(w, "  cancelled open work: %s\n", strings.Join(removed.CancelledWork, ", "))
+	}
+	if len(removed.RemovedResources) > 0 {
+		_, _ = fmt.Fprintf(w, "  removed directory entries: %s\n", strings.Join(removed.RemovedResources, ", "))
+	}
+	if removed.StillReported {
+		_, _ = fmt.Fprintf(w, "WARNING: something still reports %s (last at %s), so it can come back.\n"+
+			"  Take it out of the config of the collector that names it, or stop that collector, then remove it again.\n",
+			removed.ID, recordedTime(&removed.LastReportAt))
+	}
+	return nil
 }
 
 const defaultWorkTTLSeconds = 180
@@ -396,6 +492,7 @@ type resourcesState struct {
 	Hosts       []struct {
 		ID        string     `json:"id"`
 		Status    string     `json:"status"`
+		Rented    bool       `json:"rented"`
 		Error     *string    `json:"error"`
 		SampledAt *time.Time `json:"sampled_at"`
 		Telemetry *struct {
@@ -460,7 +557,11 @@ func printResourcesState(w io.Writer, body []byte, mode string) error {
 			if host.SampledAt != nil {
 				age = fmt.Sprintf("%ds ago", int(state.GeneratedAt.Sub(*host.SampledAt).Seconds()))
 			}
-			_, _ = fmt.Fprintf(w, "%-14s %-8s RAM available %-14s CPU %s%%   sample %s\n", host.ID, host.Status, available, cpu, age)
+			rented := ""
+			if host.Rented {
+				rented = "   rented"
+			}
+			_, _ = fmt.Fprintf(w, "%-14s %-8s RAM available %-14s CPU %s%%   sample %s%s\n", host.ID, host.Status, available, cpu, age, rented)
 			if host.Error != nil {
 				_, _ = fmt.Fprintf(w, "  telemetry: %s\n", *host.Error)
 			}

@@ -52,6 +52,9 @@ type resourcesCollectHost struct {
 	Access  string `json:"access"`
 	Address string `json:"address"`
 	Note    string `json:"note"`
+	// Rented hosts are listed only once they answer, and the service takes
+	// them off the list when their samples stop.
+	Rented bool `json:"rented,omitempty"`
 	// Transport is local, ssh, windows or push (an external reporter owns
 	// the machine snapshot; apps are still probed).
 	Transport     string                `json:"transport"`
@@ -165,6 +168,9 @@ func loadResourcesCollectConfig(path string) (resourcesCollectConfig, error) {
 		default:
 			return config, fmt.Errorf("host %s: transport must be local, ssh, windows or push", host.ID)
 		}
+		if host.Rented && host.Transport == "push" {
+			return config, fmt.Errorf("host %s: a rented push host does not belong here; use den-tool resources add-host %s --rented", host.ID, host.ID)
+		}
 		for _, app := range host.Apps {
 			if app.ProbeViaSSH && len(host.SSH) == 0 {
 				return config, fmt.Errorf("host %s app %s: probe_via_ssh needs ssh arguments", host.ID, app.Name)
@@ -179,21 +185,29 @@ func loadResourcesCollectConfig(path string) (resourcesCollectConfig, error) {
 func (c *resourcesCollector) round(ctx context.Context) {
 	c.send(ctx, http.MethodPut, resourcesPath("settings"), map[string]any{"poll_seconds": c.config.PollSeconds})
 	for position, host := range c.config.Hosts {
-		c.send(ctx, http.MethodPut, resourcesPath("hosts", host.ID), map[string]any{
-			"name": firstNonEmptyString(host.Name, host.ID), "role": host.Role, "access": host.Access, "address": host.Address,
-			"note": host.Note, "position": position,
-		})
+		// A rented host waits for its probe: registering one that is gone
+		// would put it back on the list every round.
+		if !host.Rented {
+			c.register(ctx, host, position)
+		}
 	}
 	paths := c.resourcePaths(ctx)
 	var group sync.WaitGroup
-	for _, host := range c.config.Hosts {
+	for position, host := range c.config.Hosts {
 		group.Add(2)
-		go func() { defer group.Done(); c.machine(ctx, host, paths[host.ID]) }()
+		go func() { defer group.Done(); c.machine(ctx, host, position, paths[host.ID]) }()
 		go func() { defer group.Done(); c.apps(ctx, host) }()
 	}
 	group.Add(1)
 	go func() { defer group.Done(); c.workbench(ctx) }()
 	group.Wait()
+}
+
+func (c *resourcesCollector) register(ctx context.Context, host resourcesCollectHost, position int) {
+	c.send(ctx, http.MethodPut, resourcesPath("hosts", host.ID), map[string]any{
+		"name": firstNonEmptyString(host.Name, host.ID), "role": host.Role, "access": host.Access, "address": host.Address,
+		"note": host.Note, "position": position, "rented": host.Rented,
+	})
 }
 
 // resourcePaths asks the directory which paths each host's probe checks.
@@ -224,7 +238,7 @@ func (c *resourcesCollector) resourcePaths(ctx context.Context) map[string][]str
 	return paths
 }
 
-func (c *resourcesCollector) machine(ctx context.Context, host resourcesCollectHost, paths []string) {
+func (c *resourcesCollector) machine(ctx context.Context, host resourcesCollectHost, position int, paths []string) {
 	if host.Transport == "push" {
 		return
 	}
@@ -237,7 +251,7 @@ func (c *resourcesCollector) machine(ctx context.Context, host resourcesCollectH
 	})
 	argv, stdin, err := probeCommand(host, options)
 	if err != nil {
-		c.send(ctx, http.MethodPost, resourcesPath("hosts", host.ID, "telemetry"), map[string]any{"error": err.Error()})
+		c.report(ctx, host, "telemetry", map[string]any{"error": err.Error()})
 		return
 	}
 	timeout := defaultProbeTimeout
@@ -252,10 +266,13 @@ func (c *resourcesCollector) machine(ctx context.Context, host resourcesCollectH
 		err = fmt.Errorf("probe output is not JSON: %s", tail(string(output), 200))
 	}
 	if err != nil {
-		c.send(ctx, http.MethodPost, resourcesPath("hosts", host.ID, "telemetry"), map[string]any{"error": err.Error()})
+		c.report(ctx, host, "telemetry", map[string]any{"error": err.Error()})
 		return
 	}
-	c.send(ctx, http.MethodPost, resourcesPath("hosts", host.ID, "telemetry"), map[string]any{"telemetry": json.RawMessage(output)})
+	if host.Rented {
+		c.register(ctx, host, position)
+	}
+	c.report(ctx, host, "telemetry", map[string]any{"telemetry": json.RawMessage(output)})
 }
 
 // probeCommand builds the read-only probe: the Linux probe goes over SSH
@@ -382,7 +399,7 @@ func (c *resourcesCollector) apps(ctx context.Context, host resourcesCollectHost
 		}
 		rows = append(rows, row)
 	}
-	c.send(ctx, http.MethodPost, resourcesPath("hosts", host.ID, "apps"), map[string]any{"apps": rows})
+	c.report(ctx, host, "apps", map[string]any{"apps": rows})
 }
 
 // lemonadeHealth distinguishes no models from an unrecognizable response.
@@ -568,21 +585,39 @@ func (c *resourcesCollector) workbenchFile(ctx context.Context, file string, act
 	})
 }
 
+// report sends what a probe found on a host. A rented host that is not on the
+// list, before its first answer or after its rental, is no failure.
+func (c *resourcesCollector) report(ctx context.Context, host resourcesCollectHost, kind string, value any) {
+	path := resourcesPath("hosts", host.ID, kind)
+	err := c.deliver(ctx, http.MethodPost, path, value)
+	var refused *ResourcesHTTPError
+	if host.Rented && errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound {
+		return
+	}
+	if err != nil && ctx.Err() == nil {
+		c.warn("POST %s: %v", path, err)
+	}
+}
+
 func (c *resourcesCollector) send(ctx context.Context, method string, path string, value any) {
+	if err := c.deliver(ctx, method, path, value); err != nil && ctx.Err() == nil {
+		c.warn("%s %s: %v", method, path, err)
+	}
+}
+
+func (c *resourcesCollector) deliver(ctx context.Context, method string, path string, value any) error {
 	body, err := json.Marshal(value)
 	if err != nil {
-		c.warn("encoding %s: %v", path, err)
-		return
+		return fmt.Errorf("encoding the request: %w", err)
 	}
 	if c.dryRun {
 		c.mu.Lock()
 		c.writes = append(c.writes, collectWrite{Method: method, Path: path, Body: body})
 		c.mu.Unlock()
-		return
+		return nil
 	}
-	if _, err := c.client.Do(ctx, method, path, body); err != nil && ctx.Err() == nil {
-		c.warn("%s %s: %v", method, path, err)
-	}
+	_, err = c.client.Do(ctx, method, path, body)
+	return err
 }
 
 func (c *resourcesCollector) warn(format string, args ...any) {

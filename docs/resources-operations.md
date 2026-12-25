@@ -61,6 +61,41 @@ when a machine moves. Add or change resources
 through the page, `den-tool resources register FILE`, `touch` or `maintain`.
 The directory lives in the service, not the config.
 
+## Rented machines, and taking a machine off the list
+
+A machine marked as rented leaves the page and `den-tool resources status` by
+itself two hours after its last sample (`rented_host_ttl` in the service
+config). Its open work is cancelled and its directory entries go with it. A
+check-in that is still renewed keeps it listed. Machines without the mark stay,
+however long they are off.
+
+Mark it when you add it, in one of two ways:
+
+- **With telemetry:** put `"rented": true` on the host in a collector config. A
+  config of its own keeps the rental out of `den-agents.json`; run
+  `den-tool resources collect --config FILE` for as long as the rental lasts. The
+  collector lists a rented host only once it answers, so a collector that is
+  left running does not bring an ended rental back.
+- **Without telemetry:** `den-tool resources add-host ID --rented --note "until 18:00"`.
+  It counts from the moment it was added, so it leaves after two hours unless
+  something reports samples (`report-host`) or renews a check-in there.
+
+To take a machine off at once, rented or not:
+
+```sh
+den-tool resources remove-host rented-a
+```
+
+This needs no deployment and no edit of a config. Finished work stays in the
+ledger; queued and running work there is cancelled. The command warns when the
+host was reported within the last `stale_after` (90s): the collector that names
+it can add it again, so take it out of that collector's config, restart the
+collector and remove the host once more.
+
+Removing one of our own machines also deletes its directory entries, which
+people wrote by hand. The command refuses that and names them, until you add
+`--with-resources`.
+
 ## Service and collector commands
 
 ```sh

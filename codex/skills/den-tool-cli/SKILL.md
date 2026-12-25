@@ -95,7 +95,15 @@ den-tool resources status      # machines, native queues, current check-ins
 den-tool resources resources m5-comfy   # one shared install and its notes
 den-tool resources run --host den-m5 --resource m5-comfy --purpose 'Generate' -- COMMAND
 den-tool resources check-in --host den-nimo --purpose 'Async job' --ttl 600
+den-tool resources add-host rented-a --rented --note 'until 18:00'
+den-tool resources remove-host rented-a   # off the list, page included
 ```
+
+Mark every rented machine as rented when you add it: `add-host --rented`, or
+`"rented": true` on the host in a collector config. It then leaves the list two
+hours after its last sample. `remove-host` takes any machine off at once and
+needs no deployment. If it warns that the host is still reported, stop the
+collector that names it, then remove it again.
 
 Wrap only commands that wait for their real work to finish. Claims are
 advisory; "quiet" or "stale" never means a machine or install is free.

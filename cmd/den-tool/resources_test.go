@@ -417,3 +417,70 @@ func TestLemonadeHealthDistinguishesEmptyLoadedAndUnknown(t *testing.T) {
 		})
 	}
 }
+
+func TestAddHostListsANewMachineOnly(t *testing.T) {
+	fake, _ := newFakeResources(t, map[string]string{"GET /v1/resources/state": `{"hosts":[{"id":"den-m5"}]}`})
+	var stdout, stderr bytes.Buffer
+	if code := handleResources([]string{"add-host", "rented-a", "--rented", "--note", "until noon"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("add-host = %d: %s", code, stderr.String())
+	}
+	put := fake.find("PUT", "/v1/resources/hosts/rented-a")
+	if len(put) != 1 || put[0].Body["rented"] != true || put[0].Body["name"] != "rented-a" || put[0].Body["note"] != "until noon" {
+		t.Fatalf("put = %+v", put)
+	}
+	if code := handleResources([]string{"add-host", "den-m5", "--rented"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "already listed") {
+		t.Fatalf("a listed host: %d %s", code, stderr.String())
+	}
+	if len(fake.find("PUT", "")) != 1 {
+		t.Fatal("a listed host was overwritten")
+	}
+}
+
+func TestRemoveHostWarnsWhenItIsStillReported(t *testing.T) {
+	fake, _ := newFakeResources(t, map[string]string{
+		"POST /v1/resources/hosts/gone/remove": `{"id":"gone","still_reported":false,"cancelled_work":["w1"],"removed_resources":[]}`,
+		"POST /v1/resources/hosts/live/remove": `{"id":"live","still_reported":true,"last_report_at":"2026-12-24T20:00:00Z","cancelled_work":[],"removed_resources":[]}`,
+		"POST /v1/resources/hosts/typo/remove": "!",
+	})
+	for _, test := range []struct {
+		args    []string
+		code    int
+		warning bool
+	}{{[]string{"gone"}, 0, false}, {[]string{"live", "--with-resources"}, 0, true}, {[]string{"typo"}, 1, false}, {nil, 2, false}} {
+		var stdout, stderr bytes.Buffer
+		code := handleResources(append([]string{"remove-host"}, test.args...), &stdout, &stderr)
+		if code != test.code || strings.Contains(stdout.String(), "WARNING") != test.warning {
+			t.Fatalf("remove-host %q = %d %q %q", test.args, code, stdout.String(), stderr.String())
+		}
+	}
+	if body := fake.find("POST", "/v1/resources/hosts/live/remove")[0].Body; body["with_resources"] != true {
+		t.Fatalf("body = %+v", body)
+	}
+}
+
+func TestCollectListsARentedHostOnlyOnceItAnswers(t *testing.T) {
+	fake, client := newFakeResources(t, map[string]string{"POST /v1/resources/hosts/rented-off/telemetry": "!"})
+	var warnings bytes.Buffer
+	collector := &resourcesCollector{
+		client: client, stderr: &warnings,
+		config: resourcesCollectConfig{Hosts: []resourcesCollectHost{
+			{ID: "rented-on", Transport: "ssh", SSH: []string{"rented-on"}, Rented: true},
+			{ID: "rented-off", Transport: "ssh", SSH: []string{"rented-off"}, Rented: true},
+			{ID: "den-m5", Transport: "ssh", SSH: []string{"rented-off"}},
+		}},
+		runProbe: func(_ context.Context, argv []string, _ []byte) ([]byte, error) {
+			if strings.Contains(strings.Join(argv, " "), "rented-off") {
+				return nil, errors.New("no route to host")
+			}
+			return []byte(`{}`), nil
+		},
+	}
+	collector.round(context.Background())
+	on, own := fake.find("PUT", "/v1/resources/hosts/rented-on"), fake.find("PUT", "/v1/resources/hosts/den-m5")
+	if len(on) != 1 || on[0].Body["rented"] != true || len(own) != 1 || own[0].Body["rented"] != false {
+		t.Fatalf("registered on %+v own %+v", on, own)
+	}
+	if off := fake.find("PUT", "/v1/resources/hosts/rented-off"); len(off) != 0 || warnings.Len() != 0 {
+		t.Fatalf("a machine that is off was registered %+v or warned about: %s", off, warnings.String())
+	}
+}
