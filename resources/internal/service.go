@@ -517,6 +517,17 @@ func (s *Service) UpdateWork(ctx context.Context, id string, request WorkUpdateR
 			result = toWorkResponse(work, now)
 			return nil
 		}
+		// An expired router lease cannot be revived by a delayed heartbeat;
+		// end it cleanly if an active renewal arrives after expiry.
+		if work.Source == RouterWorkSource && work.Stale(now) && state.IsActive() {
+			applyWorkState(work, WorkCancelled, now)
+			work.Note = strings.TrimSpace(work.Note + " " + routerExpiredNote)
+			if err := tx.PutWork(work); err != nil {
+				return err
+			}
+			result = toWorkResponse(work, now)
+			return nil
+		}
 		if request.Note != nil {
 			work.Note = *request.Note
 		}

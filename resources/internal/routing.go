@@ -14,6 +14,7 @@ import (
 
 const (
 	RouterWorkSource   = "router"
+	routerExpiredNote  = "Router lease expired before heartbeat."
 	defaultRouteSlots  = 1
 	defaultRouteJobs   = 8
 	defaultRoutePrio   = 50
@@ -242,27 +243,28 @@ func (s *Service) evaluateHostForRoute(host *Host, activeWork []*Work, now time.
 		return hostRouteEval{eligible: false, skipReason: "active-work:" + exclusiveBusyOwner, slotsUsed: slotsUsed}
 	}
 	if r.RequireComfyIdle {
+		sawComfy := false
 		for _, app := range host.Apps {
 			if app.Kind != "comfy" {
 				continue
 			}
+			sawComfy = true
 			if now.Sub(app.CheckedAt) > s.staleAfter {
 				return hostRouteEval{eligible: false, skipReason: "comfy-stale", slotsUsed: slotsUsed}
 			}
-			running, queued := 0, 0
-			if app.Running != nil {
-				running = *app.Running
+			if !app.Online || app.Error != nil || app.Running == nil || app.Queued == nil {
+				return hostRouteEval{eligible: false, skipReason: "comfy-unknown", slotsUsed: slotsUsed}
 			}
-			if app.Queued != nil {
-				queued = *app.Queued
-			}
-			if running > 0 || queued > 0 {
+			if *app.Running > 0 || *app.Queued > 0 {
 				return hostRouteEval{
 					eligible:   false,
-					skipReason: fmt.Sprintf("comfy-busy(%dr/%dq)", running, queued),
+					skipReason: fmt.Sprintf("comfy-busy(%dr/%dq)", *app.Running, *app.Queued),
 					slotsUsed:  slotsUsed,
 				}
 			}
+		}
+		if !sawComfy {
+			return hostRouteEval{eligible: false, skipReason: "comfy-unknown", slotsUsed: slotsUsed}
 		}
 	}
 
@@ -383,6 +385,17 @@ func (s *Service) RouteWork(ctx context.Context, request RouteWorkRequest) (Rout
 		activeWork, err := tx.ListWork(WorkFilter{ActiveOnly: true})
 		if err != nil {
 			return err
+		}
+		// Finalize expired router leases before reclaiming their slots so a
+		// delayed heartbeat can never revive a lease whose slot was reassigned.
+		for _, w := range activeWork {
+			if w.Source == RouterWorkSource && w.Stale(now) {
+				applyWorkState(w, WorkCancelled, now)
+				w.Note = strings.TrimSpace(w.Note + " " + routerExpiredNote)
+				if err := tx.PutWork(w); err != nil {
+					return err
+				}
+			}
 		}
 
 		skipped := []RouteSkip{}

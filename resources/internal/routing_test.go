@@ -83,6 +83,13 @@ func setupRoutingPool(t *testing.T) (*Service, *fakeClock) {
 	pushTelemetry(t, service, "den-k8", now, 10, ptr(0.0))
 	pushTelemetry(t, service, "den-nimo", now, 2, ptr(0.0))
 	pushTelemetry(t, service, "den-m5", now, 1, ptr(0.0))
+	for _, halo := range []string{"den-nimo", "den-m5"} {
+		if err := service.ReportApps(ctx, halo, AppsRequest{Apps: []App{{
+			Name: "ComfyUI", Kind: "comfy", Online: true, Running: ptr(0), Queued: ptr(0),
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return service, clock
 }
 
@@ -158,12 +165,17 @@ func TestRouteWorkGuardsComfyGPUDrainAndStaleWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(45 * time.Second)
-	// Refresh telemetry so hosts stay fresh while old job is stale.
+	// Refresh telemetry and idle ComfyUI sample so hosts stay fresh while old job is stale.
 	now := clock.Now()
 	pushTelemetry(t, service, "colab-build", now, 5, nil)
 	pushTelemetry(t, service, "den-k8", now, 5, ptr(0.0))
 	pushTelemetry(t, service, "den-nimo", now, 5, ptr(0.0))
 	pushTelemetry(t, service, "den-m5", now, 5, ptr(0.0))
+	if err := service.ReportApps(ctx, "den-m5", AppsRequest{Apps: []App{{
+		Name: "ComfyUI", Kind: "comfy", Online: true, Running: ptr(0), Queued: ptr(0),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
 
 	r1, err := service.RouteWork(ctx, RouteWorkRequest{Title: "cargo check", Owner: "a", Project: "p"})
 	if err != nil || !r1.Leased || r1.Host != "den-m5" {
@@ -231,4 +243,127 @@ func TestHTTPRoutingAndDrainEndpoints(t *testing.T) {
 	// Invalid routing rejected cleanly with 400.
 	call(t, http.MethodPut, base+"/hosts/den-k8/routing", `{"routing":{"enabled":true,"transport":{"kind":"bogus"}}}`, http.StatusBadRequest, nil)
 	call(t, http.MethodPost, base+"/route", fmt.Sprintf(`{"host":"missing-host","title":"x"}`), http.StatusNotFound, nil)
+}
+
+func TestExpiredRouterLeaseCannotBeRevivedByDelayedHeartbeat(t *testing.T) {
+	service, clock := setupRoutingPool(t)
+	ctx := context.Background()
+
+	// Lease single-slot colab-build for repo A with a short TTL.
+	first, err := service.RouteWork(ctx, RouteWorkRequest{
+		Title: "cargo test A1", Owner: "agent-a", Project: "repo-a", RepoKey: "repo-a",
+		Needs: []string{"rust"}, Host: "colab-build", TTLSeconds: ptr(30.0),
+	})
+	if err != nil || !first.Leased || first.Host != "colab-build" {
+		t.Fatalf("first lease = %+v, %v", first, err)
+	}
+
+	// Ordinary check-in on den-k8 to verify non-router heartbeat behavior is preserved.
+	ordinary, err := service.ReportWork(ctx, WorkReportRequest{
+		Host: "den-k8", Title: "manual job", Owner: "user", State: "running", TTLSeconds: ptr(30.0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Let both TTLs expire while keeping telemetry fresh.
+	clock.Advance(45 * time.Second)
+	pushTelemetry(t, service, "colab-build", clock.Now(), 5, nil)
+	pushTelemetry(t, service, "den-k8", clock.Now(), 5, ptr(0.0))
+
+	// Re-route repo A to colab-build -> reclaims the expired slot and cancels first.
+	second, err := service.RouteWork(ctx, RouteWorkRequest{
+		Title: "cargo test A2", Owner: "agent-b", Project: "repo-a", RepoKey: "repo-a",
+		Needs: []string{"rust"}, Host: "colab-build", TTLSeconds: ptr(60.0),
+	})
+	if err != nil || !second.Leased || second.Host != "colab-build" || second.LeaseID == first.LeaseID {
+		t.Fatalf("second lease = %+v, %v", second, err)
+	}
+
+	// Delayed heartbeat for first lease must NOT revive it.
+	revived, err := service.UpdateWork(ctx, first.LeaseID, WorkUpdateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revived.State != string(WorkCancelled) {
+		t.Fatalf("expected expired router lease to stay cancelled, got %+v", revived)
+	}
+
+	// State must report 1/1 slots used, never 2/1.
+	state, err := service.State(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range state.Hosts {
+		if h.ID == "colab-build" && h.RouterSlotsUsed != 1 {
+			t.Fatalf("expected colab-build router_slots_used=1, got %+v", h)
+		}
+	}
+
+	// Ordinary check-in heartbeat still renews cleanly as before.
+	renewed, err := service.UpdateWork(ctx, ordinary.ID, WorkUpdateRequest{})
+	if err != nil || renewed.State != string(WorkRunning) || renewed.Stale {
+		t.Fatalf("expected ordinary check-in heartbeat to renew, got %+v, %v", renewed, err)
+	}
+}
+
+func TestRequireComfyIdleSkipsMissingOrFailedProbeAndRecovers(t *testing.T) {
+	service, clock := newTestService(t)
+	ctx := context.Background()
+
+	if _, err := service.UpdateHostRouting(ctx, "den-nimo", UpdateRoutingRequest{
+		Routing: &HostRouting{
+			Enabled: true, Priority: 30, MaxSlots: 2, Jobs: 12,
+			MaxCPUPercent: ptr(45.0), MaxGPUPercent: ptr(25.0),
+			RequireComfyIdle: true,
+			Capabilities:     []string{"rust"},
+			Transport:        RoutingTransport{Kind: "lan", SSH: []string{"den-nimo"}, RemoteRoot: "/tmp"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pushTelemetry(t, service, "den-nimo", clock.Now(), 2, ptr(0.0))
+
+	// 1. Missing ComfyUI app (initial collection) -> skipped as comfy-unknown.
+	rMissing, err := service.RouteWork(ctx, RouteWorkRequest{Title: "c1", Owner: "a", Project: "p", Host: "den-nimo"})
+	if err != nil || rMissing.Leased || len(rMissing.Skipped) != 1 || rMissing.Skipped[0].Reason != "comfy-unknown" {
+		t.Fatalf("missing comfy app = %+v, %v", rMissing, err)
+	}
+
+	// 2. Queued ComfyUI job -> skipped as comfy-busy(0r/1q).
+	if err := service.ReportApps(ctx, "den-nimo", AppsRequest{Apps: []App{{
+		Name: "ComfyUI", Kind: "comfy", Online: true, Running: ptr(0), Queued: ptr(1),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	rQueued, err := service.RouteWork(ctx, RouteWorkRequest{Title: "c2", Owner: "a", Project: "p", Host: "den-nimo"})
+	if err != nil || rQueued.Leased || len(rQueued.Skipped) != 1 || rQueued.Skipped[0].Reason != "comfy-busy(0r/1q)" {
+		t.Fatalf("queued comfy app = %+v, %v", rQueued, err)
+	}
+
+	// 3. Next /queue probe times out (online=false, error set, running/queued nil, fresh CheckedAt) -> MUST stay skipped as comfy-unknown.
+	clock.Advance(20 * time.Second)
+	pushTelemetry(t, service, "den-nimo", clock.Now(), 2, ptr(0.0))
+	if err := service.ReportApps(ctx, "den-nimo", AppsRequest{Apps: []App{{
+		Name: "ComfyUI", Kind: "comfy", Online: false, Running: nil, Queued: nil, Error: ptr("timeout"),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	rFailed, err := service.RouteWork(ctx, RouteWorkRequest{Title: "c3", Owner: "a", Project: "p", Host: "den-nimo"})
+	if err != nil || rFailed.Leased || len(rFailed.Skipped) != 1 || rFailed.Skipped[0].Reason != "comfy-unknown" {
+		t.Fatalf("failed comfy probe must skip with comfy-unknown, got %+v, %v", rFailed, err)
+	}
+
+	// 4. Probe recovers with known empty queue -> eligible and leased.
+	clock.Advance(20 * time.Second)
+	pushTelemetry(t, service, "den-nimo", clock.Now(), 2, ptr(0.0))
+	if err := service.ReportApps(ctx, "den-nimo", AppsRequest{Apps: []App{{
+		Name: "ComfyUI", Kind: "comfy", Online: true, Running: ptr(0), Queued: ptr(0),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	rRecovered, err := service.RouteWork(ctx, RouteWorkRequest{Title: "c4", Owner: "a", Project: "p", Host: "den-nimo"})
+	if err != nil || !rRecovered.Leased || rRecovered.Host != "den-nimo" {
+		t.Fatalf("expected recovered den-nimo lease, got %+v, %v", rRecovered, err)
+	}
 }
