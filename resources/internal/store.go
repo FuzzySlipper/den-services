@@ -131,7 +131,7 @@ on conflict (key) do update set value = excluded.value`, key, value)
 
 // Hosts
 
-const hostColumns = `host_id, name, role, access, address, note, position, rented, telemetry, error, attempted_at, sampled_at,
+const hostColumns = `host_id, name, role, access, address, note, position, rented, routing, drained, telemetry, error, attempted_at, sampled_at,
     received_at, apps, apps_checked_at, created_at, updated_at`
 
 func (t *Tx) PutHost(host *Host) error {
@@ -139,18 +139,26 @@ func (t *Tx) PutHost(host *Host) error {
 	if err != nil {
 		return fmt.Errorf("encoding apps for %s: %w", host.ID, err)
 	}
+	var routing sql.NullString
+	if host.Routing != nil {
+		raw, err := json.Marshal(host.Routing)
+		if err != nil {
+			return fmt.Errorf("encoding routing for %s: %w", host.ID, err)
+		}
+		routing = sql.NullString{String: string(raw), Valid: true}
+	}
 	var telemetry sql.NullString
 	if len(host.Telemetry) > 0 {
 		telemetry = sql.NullString{String: string(host.Telemetry), Valid: true}
 	}
 	_, err = t.tx.ExecContext(t.ctx, `insert into hosts (`+hostColumns+`)
-values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 on conflict (host_id) do update set name = excluded.name, role = excluded.role, access = excluded.access, address = excluded.address,
-    note = excluded.note, position = excluded.position, rented = excluded.rented, telemetry = excluded.telemetry, error = excluded.error,
-    attempted_at = excluded.attempted_at, sampled_at = excluded.sampled_at, received_at = excluded.received_at,
-    apps = excluded.apps, apps_checked_at = excluded.apps_checked_at, updated_at = excluded.updated_at`,
-		host.ID, host.Name, host.Role, host.Access, host.Address, host.Note, host.Position, boolInt(host.Rented), telemetry, optionalString(host.Error),
-		formatOptionalTime(host.AttemptedAt), formatOptionalTime(host.SampledAt), formatOptionalTime(host.ReceivedAt),
+    note = excluded.note, position = excluded.position, rented = excluded.rented, routing = excluded.routing, drained = excluded.drained,
+    telemetry = excluded.telemetry, error = excluded.error, attempted_at = excluded.attempted_at, sampled_at = excluded.sampled_at,
+    received_at = excluded.received_at, apps = excluded.apps, apps_checked_at = excluded.apps_checked_at, updated_at = excluded.updated_at`,
+		host.ID, host.Name, host.Role, host.Access, host.Address, host.Note, host.Position, boolInt(host.Rented), routing, boolInt(host.Drained),
+		telemetry, optionalString(host.Error), formatOptionalTime(host.AttemptedAt), formatOptionalTime(host.SampledAt), formatOptionalTime(host.ReceivedAt),
 		string(apps), formatOptionalTime(host.AppsCheckedAt), formatTime(host.CreatedAt), formatTime(host.UpdatedAt))
 	if err != nil {
 		return fmt.Errorf("saving host %s: %w", host.ID, err)
@@ -192,11 +200,18 @@ func (t *Tx) queryHosts(query string, args ...any) ([]*Host, error) {
 	var hosts []*Host
 	for rows.Next() {
 		var host Host
-		var telemetry, hostError, attemptedAt, sampledAt, receivedAt, appsCheckedAt sql.NullString
+		var routing, telemetry, hostError, attemptedAt, sampledAt, receivedAt, appsCheckedAt sql.NullString
 		var apps, createdAt, updatedAt string
-		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Address, &host.Note, &host.Position, &host.Rented, &telemetry,
-			&hostError, &attemptedAt, &sampledAt, &receivedAt, &apps, &appsCheckedAt, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&host.ID, &host.Name, &host.Role, &host.Access, &host.Address, &host.Note, &host.Position, &host.Rented, &routing, &host.Drained,
+			&telemetry, &hostError, &attemptedAt, &sampledAt, &receivedAt, &apps, &appsCheckedAt, &createdAt, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scanning host: %w", err)
+		}
+		if routing.Valid && routing.String != "" {
+			var parsed HostRouting
+			if err := json.Unmarshal([]byte(routing.String), &parsed); err != nil {
+				return nil, fmt.Errorf("decoding routing for %s: %w", host.ID, err)
+			}
+			host.Routing = &parsed
 		}
 		if telemetry.Valid {
 			host.Telemetry = json.RawMessage(telemetry.String)

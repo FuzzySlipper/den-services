@@ -113,6 +113,10 @@ type Host struct {
 	Position int
 	// Rented marks a machine that leaves the list by itself once it is over.
 	Rented bool
+	// Routing declares optional central work-routing policy; nil means out of pool.
+	Routing *HostRouting
+	// Drained pauses automatic routing onto this host without changing its policy.
+	Drained bool
 	// Telemetry is the newest accepted probe snapshot, kept as sent.
 	Telemetry     json.RawMessage
 	Error         string

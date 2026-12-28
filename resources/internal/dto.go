@@ -15,6 +15,10 @@ type RegisterHostRequest struct {
 	Position int     `json:"position"`
 	// Rented left out keeps the stored mark.
 	Rented *bool `json:"rented"`
+	// Routing left out keeps the stored routing policy.
+	Routing *HostRouting `json:"routing,omitempty"`
+	// Drained left out keeps the stored drain state.
+	Drained *bool `json:"drained,omitempty"`
 }
 
 // RemoveHostRequest is the body of POST /v1/resources/hosts/{host_id}/remove.
@@ -90,23 +94,28 @@ type WorkUpdateRequest struct {
 }
 
 type HostResponse struct {
-	ID            string          `json:"id"`
-	Name          string          `json:"name"`
-	Role          string          `json:"role"`
-	Access        string          `json:"access"`
-	Address       string          `json:"address"`
-	Note          string          `json:"note"`
-	Position      int             `json:"position"`
-	Rented        bool            `json:"rented"`
-	Status        string          `json:"status"`
-	Stale         bool            `json:"stale"`
-	Error         *string         `json:"error"`
-	AttemptedAt   *time.Time      `json:"attempted_at"`
-	SampledAt     *time.Time      `json:"sampled_at"`
-	ReceivedAt    *time.Time      `json:"received_at"`
-	Telemetry     json.RawMessage `json:"telemetry"`
-	Apps          []AppResponse   `json:"apps"`
-	AppsCheckedAt *time.Time      `json:"apps_checked_at"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	Role            string          `json:"role"`
+	Access          string          `json:"access"`
+	Address         string          `json:"address"`
+	Note            string          `json:"note"`
+	Position        int             `json:"position"`
+	Rented          bool            `json:"rented"`
+	Routing         *HostRouting    `json:"routing,omitempty"`
+	Drained         bool            `json:"drained"`
+	RouterSlotsUsed int             `json:"router_slots_used"`
+	RouteEligible   bool            `json:"route_eligible"`
+	RouteSkipReason string          `json:"route_skip_reason,omitempty"`
+	Status          string          `json:"status"`
+	Stale           bool            `json:"stale"`
+	Error           *string         `json:"error"`
+	AttemptedAt     *time.Time      `json:"attempted_at"`
+	SampledAt       *time.Time      `json:"sampled_at"`
+	ReceivedAt      *time.Time      `json:"received_at"`
+	Telemetry       json.RawMessage `json:"telemetry"`
+	Apps            []AppResponse   `json:"apps"`
+	AppsCheckedAt   *time.Time      `json:"apps_checked_at"`
 }
 
 type AppResponse struct {

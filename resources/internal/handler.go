@@ -11,7 +11,10 @@ import (
 type ResourcesUseCases interface {
 	State(ctx context.Context, workLimit int) (StateResponse, error)
 	RegisterHost(ctx context.Context, id string, request RegisterHostRequest) (HostResponse, error)
+	UpdateHostRouting(ctx context.Context, id string, request UpdateRoutingRequest) (HostResponse, error)
+	DrainHost(ctx context.Context, id string, request DrainHostRequest) (HostResponse, error)
 	RemoveHost(ctx context.Context, id string, request RemoveHostRequest) (RemoveHostResponse, error)
+	RouteWork(ctx context.Context, request RouteWorkRequest) (RouteWorkResponse, error)
 	ReportTelemetry(ctx context.Context, id string, request TelemetryRequest) error
 	ReportApps(ctx context.Context, id string, request AppsRequest) error
 	UnloadModel(ctx context.Context, hostID string, appName string, request UnloadModelRequest) error
@@ -32,7 +35,10 @@ func NewHandler(service ResourcesUseCases) *Handler { return &Handler{service: s
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/resources/state", h.state)
 	mux.HandleFunc("PUT /v1/resources/hosts/{host_id}", h.registerHost)
+	mux.HandleFunc("PUT /v1/resources/hosts/{host_id}/routing", h.updateHostRouting)
+	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/drain", h.drainHost)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/remove", h.removeHost)
+	mux.HandleFunc("POST /v1/resources/route", h.routeWork)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/telemetry", h.telemetry)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps", h.apps)
 	mux.HandleFunc("POST /v1/resources/hosts/{host_id}/apps/{app_name}/unload", h.unloadModel)
@@ -60,6 +66,33 @@ func (h *Handler) registerHost(w http.ResponseWriter, r *http.Request) {
 	if decode(w, r, &request) {
 		respond(w, func() (HostResponse, error) {
 			return h.service.RegisterHost(r.Context(), r.PathValue("host_id"), request)
+		})
+	}
+}
+
+func (h *Handler) updateHostRouting(w http.ResponseWriter, r *http.Request) {
+	var request UpdateRoutingRequest
+	if decode(w, r, &request) {
+		respond(w, func() (HostResponse, error) {
+			return h.service.UpdateHostRouting(r.Context(), r.PathValue("host_id"), request)
+		})
+	}
+}
+
+func (h *Handler) drainHost(w http.ResponseWriter, r *http.Request) {
+	var request DrainHostRequest
+	if decode(w, r, &request) {
+		respond(w, func() (HostResponse, error) {
+			return h.service.DrainHost(r.Context(), r.PathValue("host_id"), request)
+		})
+	}
+}
+
+func (h *Handler) routeWork(w http.ResponseWriter, r *http.Request) {
+	var request RouteWorkRequest
+	if decode(w, r, &request) {
+		respond(w, func() (RouteWorkResponse, error) {
+			return h.service.RouteWork(r.Context(), request)
 		})
 	}
 }

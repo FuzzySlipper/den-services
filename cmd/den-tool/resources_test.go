@@ -484,3 +484,77 @@ func TestCollectListsARentedHostOnlyOnceItAnswers(t *testing.T) {
 		t.Fatalf("a machine that is off was registered %+v or warned about: %s", off, warnings.String())
 	}
 }
+
+func TestResourcesPoolRouteAndDrainCommands(t *testing.T) {
+	fake, _ := newFakeResources(t, map[string]string{
+		"GET /v1/resources/state": `{"generated_at":"2026-12-28T10:00:00Z","hosts":[
+			{"id":"den-k8","status":"quiet","drained":false,"router_slots_used":1,"route_eligible":true,
+			 "telemetry":{"cpu_percent":12},"routing":{"enabled":true,"priority":20,"max_slots":2,"jobs":8,"capabilities":["rust","dotnet10"]}},
+			{"id":"colab-build","status":"quiet","rented":true,"drained":true,"router_slots_used":0,"route_eligible":false,"route_skip_reason":"drained",
+			 "telemetry":{"cpu_percent":2},"routing":{"enabled":true,"priority":10,"max_slots":1,"jobs":8,"capabilities":["rust"]}}
+		]}`,
+		"POST /v1/resources/hosts/den-k8/drain": `{"id":"den-k8","drained":true}`,
+		"POST /v1/resources/route":              `{"leased":true,"lease_id":"lease-1","host":"den-k8","jobs":8,"skipped":[]}`,
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := handleResources([]string{"pool"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pool = %d: %s", code, stderr.String())
+	}
+	poolOut := stdout.String()
+	colabIdx := strings.Index(poolOut, "colab-build")
+	k8Idx := strings.Index(poolOut, "den-k8")
+	if colabIdx < 0 || k8Idx < 0 || colabIdx > k8Idx || !strings.Contains(poolOut, "skip (drained)") {
+		t.Fatalf("unexpected pool output:\n%s", poolOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := handleResources([]string{"drain", "den-k8"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("drain = %d: %s", code, stderr.String())
+	}
+	if body := fake.find("POST", "/v1/resources/hosts/den-k8/drain")[0].Body; body["drained"] != true {
+		t.Fatalf("drain body = %+v", body)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := handleResources([]string{"resume", "den-k8"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("resume = %d: %s", code, stderr.String())
+	}
+	if body := fake.find("POST", "/v1/resources/hosts/den-k8/drain")[1].Body; body["drained"] != false {
+		t.Fatalf("resume body = %+v", body)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := handleResources([]string{"route", "--purpose", "cargo test", "--project", "rusty-engine", "--needs", "rust", "--needs", "dotnet10"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("route = %d: %s", code, stderr.String())
+	}
+	routeReq := fake.find("POST", "/v1/resources/route")[0].Body
+	if routeReq["title"] != "cargo test" || routeReq["project"] != "rusty-engine" {
+		t.Fatalf("route body = %+v", routeReq)
+	}
+}
+
+func TestCollectForwardsHostRoutingPolicy(t *testing.T) {
+	fake, client := newFakeResources(t, nil)
+	var warnings bytes.Buffer
+	collector := &resourcesCollector{
+		client: client, stderr: &warnings,
+		config: resourcesCollectConfig{Hosts: []resourcesCollectHost{
+			{
+				ID: "den-k8", Transport: "ssh", SSH: []string{"den-k8"},
+				Routing: json.RawMessage(`{"enabled":true,"priority":20,"max_slots":2,"jobs":8,"capabilities":["rust"],"transport":{"kind":"lan","ssh":["den-k8"],"remote_root":"/tmp"}}`),
+			},
+		}},
+		runProbe: func(_ context.Context, _ []string, _ []byte) ([]byte, error) {
+			return []byte(`{}`), nil
+		},
+	}
+	collector.round(context.Background())
+	puts := fake.find("PUT", "/v1/resources/hosts/den-k8")
+	if len(puts) != 1 || puts[0].Body["routing"] == nil {
+		t.Fatalf("expected routing block forwarded on PUT host, got %+v", puts)
+	}
+}

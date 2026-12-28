@@ -50,6 +50,12 @@ Claims are advisory: they warn about overlaps and never grant exclusivity.
                                 take a machine off the list; finished work
                                 stays in the ledger, open work is cancelled
   report-host HOST FILE         push a telemetry snapshot (probe schema)
+  pool                          priority-ordered work routing pool & readiness
+  route --purpose P [--project P] [--repo-key K] [--needs CAP]... [--host H]
+        [--owner O] [--ttl S] [--note N]
+                                atomically lease the top-priority eligible worker
+  drain HOST                    pause automatic work routing onto HOST
+  resume HOST                   resume automatic work routing onto HOST
   collect [--config FILE] [--once] [--dry-run]
                                 the den-agents collector (see docs/resources-operations.md)
 
@@ -188,7 +194,7 @@ var workFlagNames = map[string]bool{ //nolint:gochecknoglobals
 // print, or nil when it already wrote a human-readable listing.
 func resourcesCommand(ctx context.Context, client *ResourcesClient, command string, args []string, jsonOutput bool, stdout io.Writer) ([]byte, error) {
 	switch command {
-	case "status", "hosts", "work":
+	case "status", "hosts", "work", "pool":
 		if len(args) != 0 {
 			return nil, usagef("%s takes no arguments", command)
 		}
@@ -317,6 +323,39 @@ func resourcesCommand(ctx context.Context, client *ResourcesClient, command stri
 			return nil, err
 		}
 		return postJSON(ctx, client, resourcesPath("hosts", args[0], "telemetry"), map[string]any{"telemetry": json.RawMessage(snapshot)})
+	case "drain", "resume":
+		if len(args) != 1 {
+			return nil, usagef("%s takes one host ID", command)
+		}
+		return postJSON(ctx, client, resourcesPath("hosts", args[0], "drain"), map[string]any{"drained": command == "drain"})
+	case "route":
+		valued := map[string]bool{"purpose": true, "project": true, "repo-key": true, "needs": true, "host": true, "owner": true, "ttl": true, "note": true}
+		flags, err := parseResourcesFlags(args, valued, nil)
+		if err != nil {
+			return nil, usagef("%v", err)
+		}
+		if len(flags.positional) != 0 {
+			return nil, usagef("route takes only flags")
+		}
+		if !flags.has("purpose") {
+			return nil, usagef("--purpose is required: say what the work is")
+		}
+		ttl, err := strconv.ParseFloat(flags.get("ttl", strconv.Itoa(defaultWorkTTLSeconds)), 64)
+		if err != nil || ttl <= 0 {
+			return nil, usagef("--ttl must be a positive number of seconds")
+		}
+		project, _ := os.Getwd()
+		payload := map[string]any{
+			"title":       flags.get("purpose", ""),
+			"owner":       flags.get("owner", defaultOwner()),
+			"project":     flags.get("project", project),
+			"repo_key":    flags.get("repo-key", ""),
+			"needs":       flags.values["needs"],
+			"host":        flags.get("host", ""),
+			"ttl_seconds": ttl,
+			"note":        flags.get("note", ""),
+		}
+		return postJSON(ctx, client, resourcesPath("route"), payload)
 	default:
 		return nil, usagef("unknown command %q", command)
 	}
@@ -490,9 +529,20 @@ func indentJSON(body []byte) string {
 type resourcesState struct {
 	GeneratedAt time.Time `json:"generated_at"`
 	Hosts       []struct {
-		ID        string     `json:"id"`
-		Status    string     `json:"status"`
-		Rented    bool       `json:"rented"`
+		ID              string `json:"id"`
+		Status          string `json:"status"`
+		Rented          bool   `json:"rented"`
+		Drained         bool   `json:"drained"`
+		RouterSlotsUsed int    `json:"router_slots_used"`
+		RouteEligible   bool   `json:"route_eligible"`
+		RouteSkipReason string `json:"route_skip_reason"`
+		Routing         *struct {
+			Enabled      bool     `json:"enabled"`
+			Priority     int      `json:"priority"`
+			MaxSlots     int      `json:"max_slots"`
+			Jobs         int      `json:"jobs"`
+			Capabilities []string `json:"capabilities"`
+		} `json:"routing"`
 		Error     *string    `json:"error"`
 		SampledAt *time.Time `json:"sampled_at"`
 		Telemetry *struct {
@@ -561,7 +611,15 @@ func printResourcesState(w io.Writer, body []byte, mode string) error {
 			if host.Rented {
 				rented = "   rented"
 			}
-			_, _ = fmt.Fprintf(w, "%-14s %-8s RAM available %-14s CPU %s%%   sample %s%s\n", host.ID, host.Status, available, cpu, age, rented)
+			poolTag := ""
+			if host.Routing != nil && host.Routing.Enabled {
+				if host.Drained {
+					poolTag = fmt.Sprintf("   pool #%d DRAINED", host.Routing.Priority)
+				} else {
+					poolTag = fmt.Sprintf("   pool #%d (%d/%d slots)", host.Routing.Priority, host.RouterSlotsUsed, host.Routing.MaxSlots)
+				}
+			}
+			_, _ = fmt.Fprintf(w, "%-14s %-8s RAM available %-14s CPU %s%%   sample %s%s%s\n", host.ID, host.Status, available, cpu, age, rented, poolTag)
 			if host.Error != nil {
 				_, _ = fmt.Fprintf(w, "  telemetry: %s\n", *host.Error)
 			}
@@ -594,6 +652,43 @@ func printResourcesState(w io.Writer, body []byte, mode string) error {
 			}
 		}
 		_, _ = fmt.Fprintln(w, "\nQuiet means no heavy activity measured in this sample. Claims are advisory; inspect before maintenance.")
+	case "pool":
+		_, _ = fmt.Fprintf(w, "%4s  %-14s %-7s %5s  %-26s %s\n", "PRIO", "HOST", "SLOTS", "CPU", "STATE", "CAPABILITIES")
+		type poolRow struct {
+			prio int
+			line string
+		}
+		var rows []poolRow
+		for _, host := range state.Hosts {
+			if host.Routing == nil {
+				continue
+			}
+			cpu := "-"
+			if host.Telemetry != nil && host.Telemetry.CPUPercent != nil {
+				cpu = strconv.FormatFloat(*host.Telemetry.CPUPercent, 'f', 0, 64) + "%"
+			}
+			stateText := "READY"
+			if !host.RouteEligible {
+				stateText = "skip (" + host.RouteSkipReason + ")"
+			}
+			slots := fmt.Sprintf("%d/%d", host.RouterSlotsUsed, host.Routing.MaxSlots)
+			line := fmt.Sprintf("%4d  %-14s %-7s %5s  %-26s %s", host.Routing.Priority, host.ID, slots, cpu, stateText, strings.Join(host.Routing.Capabilities, ","))
+			rows = append(rows, poolRow{prio: host.Routing.Priority, line: line})
+		}
+		// Keep stable priority order.
+		for i := 0; i < len(rows); i++ {
+			for j := i + 1; j < len(rows); j++ {
+				if rows[j].prio < rows[i].prio {
+					rows[i], rows[j] = rows[j], rows[i]
+				}
+			}
+		}
+		for _, row := range rows {
+			_, _ = fmt.Fprintln(w, row.line)
+		}
+		if len(rows) == 0 {
+			_, _ = fmt.Fprintln(w, "(no hosts registered with routing policies)")
+		}
 	case "resources":
 		for _, r := range state.Resources {
 			_, _ = fmt.Fprintf(w, "%-23s %-12s %-13s %s\n", r.ID, r.Host, r.Lifecycle, r.Path)

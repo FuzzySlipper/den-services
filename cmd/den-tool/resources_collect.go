@@ -55,6 +55,8 @@ type resourcesCollectHost struct {
 	// Rented hosts are listed only once they answer, and the service takes
 	// them off the list when their samples stop.
 	Rented bool `json:"rented,omitempty"`
+	// Routing declares optional central work-routing policy for this host.
+	Routing json.RawMessage `json:"routing,omitempty"`
 	// Transport is local, ssh, windows or push (an external reporter owns
 	// the machine snapshot; apps are still probed).
 	Transport     string                `json:"transport"`
@@ -204,10 +206,14 @@ func (c *resourcesCollector) round(ctx context.Context) {
 }
 
 func (c *resourcesCollector) register(ctx context.Context, host resourcesCollectHost, position int) {
-	c.send(ctx, http.MethodPut, resourcesPath("hosts", host.ID), map[string]any{
+	payload := map[string]any{
 		"name": firstNonEmptyString(host.Name, host.ID), "role": host.Role, "access": host.Access, "address": host.Address,
 		"note": host.Note, "position": position, "rented": host.Rented,
-	})
+	}
+	if len(host.Routing) > 0 && string(host.Routing) != "null" {
+		payload["routing"] = host.Routing
+	}
+	c.send(ctx, http.MethodPut, resourcesPath("hosts", host.ID), payload)
 }
 
 // resourcePaths asks the directory which paths each host's probe checks.

@@ -73,9 +73,13 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 	if err := validateID("host_id", id); err != nil {
 		return HostResponse{}, err
 	}
+	validatedRouting, err := validateHostRouting(request.Routing)
+	if err != nil {
+		return HostResponse{}, err
+	}
 	now := s.now().UTC()
 	var saved *Host
-	err := s.inTx(ctx, func(tx *Tx) error {
+	err = s.inTx(ctx, func(tx *Tx) error {
 		host, err := tx.Host(id)
 		if err != nil {
 			return err
@@ -90,6 +94,12 @@ func (s *Service) RegisterHost(ctx context.Context, id string, request RegisterH
 		}
 		if request.Rented != nil {
 			host.Rented = *request.Rented
+		}
+		if validatedRouting != nil {
+			host.Routing = validatedRouting
+		}
+		if request.Drained != nil {
+			host.Drained = *request.Drained
 		}
 		host.UpdatedAt = now
 		saved = host
@@ -679,9 +689,19 @@ func (s *Service) hostResponse(host *Host, work []*Work, now time.Time) HostResp
 	if len(telemetry) == 0 {
 		telemetry = json.RawMessage("null")
 	}
+	var routeSlots int
+	var routeEligible bool
+	var routeSkipReason string
+	if host.Routing != nil {
+		eval := s.evaluateHostForRoute(host, work, now, nil, "")
+		routeSlots = eval.slotsUsed
+		routeEligible = eval.eligible
+		routeSkipReason = eval.skipReason
+	}
 	return HostResponse{
 		ID: host.ID, Name: host.Name, Role: host.Role, Access: host.Access, Address: host.Address, Note: host.Note, Position: host.Position,
-		Rented: host.Rented,
+		Rented: host.Rented, Routing: host.Routing, Drained: host.Drained, RouterSlotsUsed: routeSlots,
+		RouteEligible: routeEligible, RouteSkipReason: routeSkipReason,
 		Status: string(status), Stale: stale, Error: hostError, AttemptedAt: host.AttemptedAt,
 		SampledAt: host.SampledAt, ReceivedAt: host.ReceivedAt, Telemetry: telemetry, Apps: apps,
 		AppsCheckedAt: host.AppsCheckedAt,

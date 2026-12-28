@@ -245,6 +245,39 @@ needs `"with_resources": true`; without it the request is refused with
 `still_reported` is true when something wrote the host after its registration
 and within the last `stale_after_seconds`. Such a reporter can add it again.
 
+### `PUT /v1/resources/hosts/{host_id}/routing` and `POST /v1/resources/hosts/{host_id}/drain`
+
+- `PUT /v1/resources/hosts/{host_id}/routing` sets or clears a host's optional
+  central work-routing policy (`routing`, `clear_routing`, `drained`).
+- `POST /v1/resources/hosts/{host_id}/drain` with `{"drained": true|false}`
+  pauses or resumes automatic routing onto a host without editing its policy.
+- `PUT /v1/resources/hosts/{host_id}` accepts optional `routing` and `drained`
+  fields; omitting either keeps the stored value so collectors never un-drain a
+  host paused from the UI.
+
+### `POST /v1/resources/route`: central priority-ordered work lease
+
+Picks the highest-priority eligible pool host and atomically records a running
+`source: "router"` work row in SQLite:
+
+```json
+{"title": "cargo test (rusty-engine)", "owner": "build-spread",
+ "project": "rusty-engine", "repo_key": "rusty-engine",
+ "needs": ["rust"], "ttl_seconds": 300}
+```
+
+Response when leased:
+
+```json
+{"leased": true, "lease_id": "6f0c…", "host": "den-k8", "jobs": 8,
+ "transport": {"kind": "lan", "ssh": ["den-k8"], "remote_root": "…", "nfs_source_root": "/mnt/den-agents"},
+ "expires_at": "…", "skipped": []}
+```
+
+When no pool host qualifies, the response is `200 OK` with `"leased": false`,
+`"reason"`, and `"skipped"` so callers can fall back to local execution.
+Callers renew and release leases through `POST /v1/resources/work/{lease_id}`.
+
 ### Host collection (den-tool resources collect)
 
 | Route | Body |

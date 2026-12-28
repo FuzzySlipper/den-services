@@ -31,7 +31,33 @@
       ],
       "access": "ssh den-k8",
       "note": "Build on local disk. The den-agents NFS mount is a source for Git commits.",
-      "address": "192.168.1.22"
+      "address": "192.168.1.22",
+      "routing": {
+        "enabled": true,
+        "priority": 20,
+        "max_slots": 2,
+        "jobs": 8,
+        "max_cpu_percent": 75,
+        "require_exclusive_idle": true,
+        "capabilities": [
+          "rust",
+          "dotnet10",
+          "node",
+          "python3",
+          "llvmpipe",
+          "lan",
+          "engine-test-host",
+          "glibc-2.43"
+        ],
+        "transport": {
+          "kind": "lan",
+          "ssh": [
+            "den-k8"
+          ],
+          "remote_root": "/home/agent/.local/state/den-build-spread/work",
+          "nfs_source_root": "/mnt/den-agents"
+        }
+      }
     },
     {
       "id": "den-nimo",
@@ -67,7 +93,35 @@
       ],
       "note": "Unified memory. Ubuntu 26.10, provisioned by server-access strix-halo/provision; ComfyUI installs from strix-halo/comfy specs.",
       "timeout": 40,
-      "address": "192.168.1.23"
+      "address": "192.168.1.23",
+      "routing": {
+        "enabled": true,
+        "priority": 30,
+        "max_slots": 2,
+        "jobs": 12,
+        "max_cpu_percent": 45,
+        "max_gpu_percent": 25,
+        "require_comfy_idle": true,
+        "require_exclusive_idle": true,
+        "capabilities": [
+          "rust",
+          "dotnet10",
+          "node",
+          "python3",
+          "llvmpipe",
+          "lan",
+          "engine-test-host",
+          "glibc-2.43"
+        ],
+        "transport": {
+          "kind": "lan",
+          "ssh": [
+            "den-nimo"
+          ],
+          "remote_root": "/home/agent/.local/state/den-build-spread/work",
+          "sync_engine_pair": true
+        }
+      }
     },
     {
       "id": "den-m5",
@@ -102,7 +156,35 @@
         }
       ],
       "note": "Unified memory. Ubuntu 26.10, provisioned by server-access strix-halo/provision; ComfyUI installs from strix-halo/comfy specs.",
-      "address": "192.168.1.24"
+      "address": "192.168.1.24",
+      "routing": {
+        "enabled": true,
+        "priority": 40,
+        "max_slots": 2,
+        "jobs": 12,
+        "max_cpu_percent": 45,
+        "max_gpu_percent": 25,
+        "require_comfy_idle": true,
+        "require_exclusive_idle": true,
+        "capabilities": [
+          "rust",
+          "dotnet10",
+          "node",
+          "python3",
+          "llvmpipe",
+          "lan",
+          "engine-test-host",
+          "glibc-2.43"
+        ],
+        "transport": {
+          "kind": "lan",
+          "ssh": [
+            "den-m5"
+          ],
+          "remote_root": "/home/agent/.local/state/den-build-spread/work",
+          "sync_engine_pair": true
+        }
+      }
     },
     {
       "id": "gpu-lab",

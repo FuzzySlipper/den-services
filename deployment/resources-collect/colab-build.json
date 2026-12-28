@@ -1,0 +1,45 @@
+{
+  "poll_seconds": 20,
+  "hosts": [
+    {
+      "id": "colab-build",
+      "name": "colab-build",
+      "role": "Google Colab High-RAM CPU (8 vCPU / 50 GiB) · Rust & .NET build/test offload",
+      "rented": true,
+      "transport": "ssh",
+      "ssh": [
+        "colab-build"
+      ],
+      "disks": [
+        "/",
+        "/content"
+      ],
+      "docker_sockets": [],
+      "timeout": 25,
+      "access": "ssh colab-build (managed by colab-build enable|disable)",
+      "address": "colab:build (0.26 CU/hr)",
+      "note": "Rented Colab build worker. Only run this collector while the session is enabled so SSH does not auto-create a runtime.",
+      "routing": {
+        "enabled": true,
+        "priority": 10,
+        "max_slots": 1,
+        "jobs": 8,
+        "max_cpu_percent": 85,
+        "capabilities": [
+          "rust",
+          "dotnet10",
+          "node",
+          "python3",
+          "llvmpipe"
+        ],
+        "transport": {
+          "kind": "colab",
+          "ssh": [
+            "colab-build"
+          ],
+          "remote_root": "/home/agent/dev"
+        }
+      }
+    }
+  ]
+}
