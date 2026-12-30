@@ -30,7 +30,9 @@
           "dotnet10",
           "node",
           "python3",
-          "llvmpipe"
+          "llvmpipe",
+          "engine-test-host",
+          "glibc-2.43"
         ],
         "transport": {
           "kind": "colab",
